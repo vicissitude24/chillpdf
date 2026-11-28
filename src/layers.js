@@ -1,0 +1,410 @@
+// Edit layer (1:1 object editing of existing PDF content) and form-filling layer.
+// Author: Jorge Maravilla
+import * as bridge from './bridge.js';
+import { h, esc, toast, toastErr } from './ui.js';
+import { icon } from './icons.js';
+
+export function cssFontFor(font) {
+  const n = `${font?.family || ''} ${font?.name || ''}`.toLowerCase();
+  const fams = [];
+  const fam = (font?.family || '').replace(/^[A-Z]{6}\+/, '');
+  if (fam) fams.push(`'${fam}'`);
+  if (n.includes('calibri') || n.includes('carlito')) fams.push("'Calibri'", "'Carlito'");
+  if (n.includes('cambria') || n.includes('caladea')) fams.push("'Cambria'", "'Caladea'");
+  if (n.includes('times') || (font?.serif && !n.includes('sans'))) fams.push("'Times New Roman'", "'Liberation Serif'", 'serif');
+  else if (n.includes('courier') || font?.mono) fams.push("'Courier New'", "'Liberation Mono'", 'monospace');
+  else fams.push("'Arial'", "'Liberation Sans'", 'Helvetica', 'sans-serif');
+  return fams.join(', ');
+}
+
+/** Sample the background colour of the rendered page under a rect (points). */
+function sampleBg(p, r, zoom) {
+  try {
+    const img = p.img;
+    if (!img || !img.naturalWidth) return '#ffffff';
+    const sx = img.naturalWidth / p.w;
+    const c = document.createElement('canvas');
+    c.width = 3;
+    c.height = 1;
+    const ctx = c.getContext('2d');
+    const pts = [
+      [r.x - 1.5, r.y + r.h / 2],
+      [r.x + r.w + 1.5, r.y + r.h / 2],
+      [r.x + r.w / 2, r.y - 1.5],
+    ];
+    pts.forEach(([x, y], k) => ctx.drawImage(img, Math.max(0, x * sx), Math.max(0, y * sx), 1, 1, k, 0, 1, 1));
+    const d = ctx.getImageData(0, 0, 3, 1).data;
+    const avg = [0, 1, 2].map((ch) => Math.round((d[ch] + d[ch + 4] + d[ch + 8]) / 3));
+    return `rgb(${avg.join(',')})`;
+  } catch {
+    return '#ffffff';
+  }
+}
+
+export class EditLayer {
+  constructor(tab, viewer, app) {
+    this.tab = tab;
+    this.viewer = viewer;
+    this.app = app;
+    this.cache = new Map(); // page -> {rev, lines, objs}
+    this.active = false;
+    this.sel = null;
+    viewer.on('pagevisible', (p) => this.active && this.ensure(p));
+    viewer.on('rebuilt', () => this.cache.clear());
+  }
+
+  setActive(on) {
+    this.active = on;
+    this.clearSel();
+    for (const p of this.viewer.pages) p.layers.querySelector('.editlayer')?.remove();
+    if (on) for (const p of this.viewer.pages) if (p.img) this.ensure(p);
+  }
+
+  async data(i) {
+    const c = this.cache.get(i);
+    if (c && c.rev === this.tab.rev) return c;
+    const [lines, objs] = await Promise.all([bridge.call('text_lines', { doc: this.tab.id, page: i }), bridge.call('objects', { doc: this.tab.id, page: i })]);
+    const d = { rev: this.tab.rev, lines, objs };
+    this.cache.set(i, d);
+    return d;
+  }
+
+  async ensure(p) {
+    const existing = p.layers.querySelector('.editlayer');
+    if (existing && existing.dataset.rev === String(this.tab.rev)) return;
+    const d = await this.data(p.i);
+    if (!this.active) return;
+    p.layers.querySelector('.editlayer')?.remove();
+    const layer = h(`<div class="editlayer" data-rev="${this.tab.rev}"></div>`);
+    // images & vector objects first (below text boxes)
+    for (const o of d.objs) {
+      if (o.kind !== 'image' && o.kind !== 'path' && o.kind !== 'form') continue;
+      if (o.rect.w > p.w * 0.98 && o.rect.h > p.h * 0.98) continue; // full-page backgrounds
+      if (o.rect.w < 1.5 && o.rect.h < 1.5) continue;
+      const b = h(`<div class="ob obj" title="${o.kind === 'image' ? 'Image' : 'Graphic'} — drag to move"></div>`);
+      Object.assign(b.style, { left: `${o.rect.x}px`, top: `${o.rect.y}px`, width: `${Math.max(o.rect.w, 2)}px`, height: `${Math.max(o.rect.h, 2)}px` });
+      b.onpointerdown = (e) => this.startObjDrag(e, p, o, b);
+      layer.appendChild(b);
+    }
+    for (const ln of d.lines) {
+      const b = h(`<div class="ob text" title="Click to edit: ${esc(ln.font.name)} ${ln.size.toFixed(1)}pt"></div>`);
+      Object.assign(b.style, { left: `${ln.rect.x - 1}px`, top: `${ln.rect.y - 1}px`, width: `${ln.rect.w + 2}px`, height: `${ln.rect.h + 2}px` });
+      b.onpointerdown = (e) => this.startTextDrag(e, p, ln, b);
+      layer.appendChild(b);
+    }
+    layer.onpointerdown = (e) => {
+      if (e.target === layer) {
+        if (this.tab.tool === 'addtext') this.newText(p, this.viewer.pointAt(e, p.el));
+        else this.clearSel();
+      }
+    };
+    p.layers.appendChild(layer);
+  }
+
+  clearSel() {
+    this.sel = null;
+    document.querySelectorAll('.editlayer .ob.sel').forEach((e) => e.classList.remove('sel'));
+    document.querySelectorAll('.edit-ctx').forEach((e) => e.remove());
+    this.viewer.pages.forEach((p) => p.layers.querySelectorAll('.handle').forEach((e) => e.remove()));
+  }
+
+  // ---- text: click edits in place, drag moves the line
+  startTextDrag(e, p, ln, box) {
+    e.stopPropagation();
+    if (this.tab.tool === 'addtext') return this.newText(p, this.viewer.pointAt(e, p.el));
+    const start = { x: e.clientX, y: e.clientY };
+    let moved = false;
+    const mv = (ev) => {
+      const dx = (ev.clientX - start.x) / this.viewer.zoom;
+      const dy = (ev.clientY - start.y) / this.viewer.zoom;
+      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+      if (moved) box.style.transform = `translate(${dx}px, ${dy}px)`;
+    };
+    const upx = async (ev) => {
+      window.removeEventListener('pointermove', mv);
+      window.removeEventListener('pointerup', upx);
+      if (!moved) return this.editLine(p, ln, box);
+      const dx = (ev.clientX - start.x) / this.viewer.zoom;
+      const dy = (ev.clientY - start.y) / this.viewer.zoom;
+      await this.tab.engineOp(() => bridge.call('move_objects', { doc: this.tab.id, page: p.i, ids: ln.ids, dx, dy }), [p.i]);
+    };
+    window.addEventListener('pointermove', mv);
+    window.addEventListener('pointerup', upx);
+  }
+
+  editLine(p, ln, box) {
+    this.clearSel();
+    document.querySelectorAll('.inline-editor').forEach((x) => x.blur());
+    const bg = sampleBg(p, ln.rect, this.viewer.zoom);
+    const ed = h('<div class="inline-editor" contenteditable="true" spellcheck="false"></div>');
+    ed.textContent = ln.text;
+    const style = { size: ln.size, color: ln.color, bold: ln.font.bold, italic: ln.font.italic, family: null };
+    const apply = () => {
+      ed.style.cssText = `left:${ln.rect.x}px;top:${ln.rect.y - ln.size * 0.08}px;min-width:${ln.rect.w}px;height:${ln.rect.h + ln.size * 0.16}px;font-size:${style.size}px;line-height:${ln.rect.h + ln.size * 0.16}px;font-family:${style.family ? `'${style.family}', sans-serif` : cssFontFor(ln.font)};font-weight:${style.bold ? 700 : 400};font-style:${style.italic ? 'italic' : 'normal'};color:${style.color};background:${bg}`;
+    };
+    apply();
+    p.layers.appendChild(ed);
+    box.style.visibility = 'hidden';
+    // floating style bar
+    const bar = h(`<div class="ctxbar edit-ctx">
+      <button class="iconbtn" data-a="smaller" title="Smaller">A−</button><span class="small" data-v="size">${style.size.toFixed(1)}</span><button class="iconbtn" data-a="bigger" title="Larger">A+</button>
+      <button class="iconbtn ${style.bold ? 'on' : ''}" data-a="bold" title="Bold">${icon('bold')}</button>
+      <button class="iconbtn ${style.italic ? 'on' : ''}" data-a="italic" title="Italic">${icon('italic')}</button>
+      <input type="color" data-a="color" value="${/^#/.test(style.color) ? style.color : '#000000'}" title="Text colour">
+      <button class="iconbtn" data-a="ok" title="Apply (Enter)">${icon('check')}</button>
+      <button class="iconbtn" data-a="cancel" title="Cancel (Esc)">${icon('close')}</button></div>`);
+    document.body.appendChild(bar);
+    const pos = () => {
+      const r = ed.getBoundingClientRect();
+      bar.style.left = `${Math.max(8, Math.min(innerWidth - bar.offsetWidth - 8, r.left))}px`;
+      bar.style.top = `${Math.max(56, r.top - bar.offsetHeight - 8)}px`;
+    };
+    pos();
+    let cancelled = false;
+    let done = false;
+    bar.onpointerdown = (e) => {
+      if (e.target.tagName !== 'INPUT') e.preventDefault();
+    };
+    bar.onclick = (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'smaller') style.size = Math.max(3, style.size - 0.5);
+      if (a === 'bigger') style.size += 0.5;
+      if (a === 'bold') style.bold = !style.bold;
+      if (a === 'italic') style.italic = !style.italic;
+      if (a === 'ok') return ed.blur();
+      if (a === 'cancel') {
+        cancelled = true;
+        return ed.blur();
+      }
+      bar.querySelector('[data-v=size]').textContent = style.size.toFixed(1);
+      bar.querySelector('[data-a=bold]').classList.toggle('on', style.bold);
+      bar.querySelector('[data-a=italic]').classList.toggle('on', style.italic);
+      apply();
+      ed.focus();
+    };
+    bar.querySelector('[data-a=color]').oninput = (e) => {
+      style.color = e.target.value;
+      apply();
+    };
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      const text = ed.textContent.replace(/\n/g, ' ');
+      ed.remove();
+      bar.remove();
+      box.style.visibility = '';
+      if (cancelled) return;
+      const changed = text !== ln.text || Math.abs(style.size - ln.size) > 0.01 || style.color !== ln.color || style.bold !== ln.font.bold || style.italic !== ln.font.italic;
+      if (!changed) return;
+      const st = {};
+      if (Math.abs(style.size - ln.size) > 0.01) st.size = style.size;
+      if (style.color !== ln.color) st.color = style.color;
+      if (style.bold !== ln.font.bold) st.bold = style.bold;
+      if (style.italic !== ln.font.italic) st.italic = style.italic;
+      try {
+        const r = await this.tab.engineOp(() => bridge.call('edit_text', { doc: this.tab.id, page: p.i, ids: ln.ids, text, style: st }), [p.i]);
+        if (r && !r.kept_font) toast(`Embedded font lacked some characters — matched with ${r.font_used}`, '', 4200);
+      } catch (err) {
+        toastErr(err);
+      }
+    };
+    ed.addEventListener('blur', () => setTimeout(() => !bar.matches(':hover') || done ? finish() : null, 0));
+    ed.addEventListener('focusout', (e) => {
+      if (!bar.contains(e.relatedTarget)) finish();
+    });
+    ed.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        ed.blur();
+      }
+      if (e.key === 'Escape') {
+        cancelled = true;
+        ed.blur();
+      }
+    });
+    ed.focus();
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(range);
+  }
+
+  newText(p, pt) {
+    const st = this.tab.toolProps.addtext || { size: 12, color: '#000000', family: 'Montserrat' };
+    const ed = h('<div class="inline-editor" contenteditable="true"></div>');
+    ed.style.cssText = `left:${pt.x}px;top:${pt.y - st.size * 0.6}px;min-width:60px;font-size:${st.size}px;font-family:'${st.family}',sans-serif;color:${st.color};background:rgba(255,255,255,.7);white-space:pre`;
+    p.layers.appendChild(ed);
+    setTimeout(() => ed.focus(), 10);
+    const finish = async () => {
+      const text = ed.innerText.trim();
+      ed.remove();
+      if (!text) return;
+      await this.tab.engineOp(() => bridge.call('add_text', { doc: this.tab.id, page: p.i, x: pt.x, y: pt.y - st.size * 0.6, text, family: st.family, size: st.size, color: st.color }), [p.i]).catch(toastErr);
+    };
+    ed.addEventListener('blur', finish, { once: true });
+    ed.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') ed.blur();
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) ed.blur();
+    });
+  }
+
+  // ---- objects: select, move, resize, delete, replace
+  startObjDrag(e, p, o, box) {
+    e.stopPropagation();
+    e.preventDefault();
+    this.selectObj(p, o, box);
+    const start = { x: e.clientX, y: e.clientY };
+    let moved = false;
+    const mv = (ev) => {
+      const dx = (ev.clientX - start.x) / this.viewer.zoom;
+      const dy = (ev.clientY - start.y) / this.viewer.zoom;
+      if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+      if (moved) {
+        box.style.transform = `translate(${dx}px,${dy}px)`;
+        p.layers.querySelectorAll('.handle').forEach((hd) => (hd.style.transform = `translate(${dx}px,${dy}px)`));
+      }
+    };
+    const upx = async (ev) => {
+      window.removeEventListener('pointermove', mv);
+      window.removeEventListener('pointerup', upx);
+      if (!moved) return;
+      const dx = (ev.clientX - start.x) / this.viewer.zoom;
+      const dy = (ev.clientY - start.y) / this.viewer.zoom;
+      this.clearSel();
+      await this.tab.engineOp(() => bridge.call('move_objects', { doc: this.tab.id, page: p.i, ids: [o.idx], dx, dy }), [p.i]).catch(toastErr);
+    };
+    window.addEventListener('pointermove', mv);
+    window.addEventListener('pointerup', upx);
+  }
+
+  selectObj(p, o, box) {
+    this.clearSel();
+    this.sel = { p, o };
+    box.classList.add('sel');
+    // resize handle (bottom-right) keeps aspect for images
+    const hd = h('<div class="handle" title="Resize"></div>');
+    Object.assign(hd.style, { left: `${o.rect.x + o.rect.w - 6 / this.viewer.zoom}px`, top: `${o.rect.y + o.rect.h - 6 / this.viewer.zoom}px`, width: `${12 / this.viewer.zoom}px`, height: `${12 / this.viewer.zoom}px`, cursor: 'nwse-resize' });
+    hd.onpointerdown = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const s0 = { x: e.clientX, y: e.clientY };
+      const mv = (ev) => {
+        const k = Math.max(0.05, 1 + ((ev.clientX - s0.x) / this.viewer.zoom) / o.rect.w);
+        box.style.width = `${o.rect.w * k}px`;
+        box.style.height = `${o.rect.h * (o.kind === 'image' ? k : 1 + ((ev.clientY - s0.y) / this.viewer.zoom) / o.rect.h)}px`;
+      };
+      const upx = async () => {
+        window.removeEventListener('pointermove', mv);
+        window.removeEventListener('pointerup', upx);
+        const to = { x: o.rect.x, y: o.rect.y, w: parseFloat(box.style.width), h: parseFloat(box.style.height) };
+        this.clearSel();
+        await this.tab.engineOp(() => bridge.call('resize_objects', { doc: this.tab.id, page: p.i, ids: [o.idx], from: o.rect, to }), [p.i]).catch(toastErr);
+      };
+      window.addEventListener('pointermove', mv);
+      window.addEventListener('pointerup', upx);
+    };
+    p.layers.appendChild(hd);
+    const bar = h('<div class="ctxbar edit-ctx"></div>');
+    const add = (ic, title, fn) => {
+      const b = h(`<button class="iconbtn" title="${title}">${icon(ic)}</button>`);
+      b.onclick = fn;
+      bar.appendChild(b);
+    };
+    if (o.kind === 'image') {
+      add('image', 'Replace image', async () => {
+        const f = await bridge.pickImages(false);
+        if (!f.length) return;
+        this.clearSel();
+        await this.tab.engineOp(() => bridge.call('replace_image', { doc: this.tab.id, page: p.i, idx: o.idx, path: f[0].path }), [p.i]).catch(toastErr);
+      });
+      add('download', 'Save image as…', async () => {
+        const t = await bridge.saveTarget(`image-p${p.i + 1}.png`, 'png');
+        if (!t) return;
+        await bridge.call('extract_image', { doc: this.tab.id, page: p.i, idx: o.idx, out: t.path }).catch(toastErr);
+        await bridge.finishSave(t);
+      });
+    } else {
+      const c = h('<input type="color" title="Colour" value="#000000">');
+      c.onchange = () => {
+        this.clearSel();
+        this.tab.engineOp(() => bridge.call('recolor_objects', { doc: this.tab.id, page: p.i, ids: [o.idx], color: c.value, stroke: true }), [p.i]).catch(toastErr);
+      };
+      bar.appendChild(c);
+    }
+    add('trash', 'Delete', async () => {
+      this.clearSel();
+      await this.tab.engineOp(() => bridge.call('delete_objects', { doc: this.tab.id, page: p.i, ids: [o.idx] }), [p.i]).catch(toastErr);
+    });
+    document.body.appendChild(bar);
+    const r = box.getBoundingClientRect();
+    bar.style.left = `${Math.max(8, Math.min(innerWidth - bar.offsetWidth - 8, r.left))}px`;
+    bar.style.top = `${Math.max(56, r.top - bar.offsetHeight - 10)}px`;
+  }
+
+  async deleteSelected() {
+    if (!this.sel) return false;
+    const { p, o } = this.sel;
+    this.clearSel();
+    await this.tab.engineOp(() => bridge.call('delete_objects', { doc: this.tab.id, page: p.i, ids: [o.idx] }), [p.i]).catch(toastErr);
+    return true;
+  }
+}
+
+export class FormLayer {
+  constructor(tab, viewer, app) {
+    this.tab = tab;
+    this.viewer = viewer;
+    this.app = app;
+    this.active = false;
+    this.cache = new Map();
+    viewer.on('pagevisible', (p) => this.active && this.ensure(p));
+  }
+  setActive(on) {
+    this.active = on;
+    for (const p of this.viewer.pages) p.layers.querySelector('.formlayer')?.remove();
+    if (on) for (const p of this.viewer.pages) if (p.img) this.ensure(p);
+  }
+  async ensure(p) {
+    const ex = p.layers.querySelector('.formlayer');
+    if (ex && ex.dataset.rev === String(this.tab.formRev ?? 0)) return;
+    const fields = await bridge.call('fields', { doc: this.tab.id, page: p.i }).catch(() => []);
+    if (!this.active) return;
+    p.layers.querySelector('.formlayer')?.remove();
+    if (!fields.length) return;
+    const layer = h(`<div class="formlayer" data-rev="${this.tab.formRev ?? 0}"></div>`);
+    for (const f of fields) {
+      let inp;
+      const r = f.rect;
+      const fs = Math.max(6, Math.min(r.h * 0.65, 14));
+      if (f.kind === 'text') {
+        inp = f.multiline ? h('<textarea class="ff"></textarea>') : h(`<input class="ff" type="${f.password ? 'password' : 'text'}">`);
+        inp.value = f.value;
+        inp.onchange = () => this.set(p, f, { value: inp.value });
+      } else if (f.kind === 'checkbox' || f.kind === 'radio') {
+        inp = h(`<input class="ff" type="checkbox" ${f.checked ? 'checked' : ''}>`);
+        inp.onchange = () => this.set(p, f, { checked: inp.checked });
+      } else if (f.kind === 'combo' || f.kind === 'list') {
+        inp = h(`<select class="ff">${['', ...f.options].map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`);
+        inp.onchange = () => this.set(p, f, { value: inp.value });
+      } else if (f.kind === 'signature') {
+        inp = h(`<button class="ff" style="font-size:${fs}px;cursor:pointer">✍ Sign here</button>`);
+        inp.onclick = () => this.app.signField?.(this.tab, p.i, f.rect);
+      } else continue;
+      inp.title = f.tooltip || f.name;
+      if (f.readonly) inp.disabled = true;
+      Object.assign(inp.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px`, fontSize: `${fs}px` });
+      layer.appendChild(inp);
+    }
+    p.layers.appendChild(layer);
+  }
+  async set(p, f, v) {
+    try {
+      await this.tab.engineOp(() => bridge.call('set_field', { doc: this.tab.id, page: p.i, annot: f.annot, ...v }), [p.i], { keepForms: true });
+    } catch (e) {
+      toastErr(e);
+    }
+  }
+}

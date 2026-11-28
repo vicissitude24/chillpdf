@@ -1,0 +1,15 @@
+[package]
+name = "chillpdf-dev"
+description = "HTTP bridge to run the ChillPDF UI in a browser during development/testing"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+chillpdf-core = { path = "../chillpdf-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tower-http = { version = "0.6", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"

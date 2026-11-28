@@ -1,0 +1,1012 @@
+// ChillPDF application shell. Author: Jorge Maravilla
+import '@fontsource/montserrat/400.css';
+import '@fontsource/montserrat/500.css';
+import '@fontsource/montserrat/600.css';
+import '@fontsource/montserrat/700.css';
+import './styles.css';
+import * as bridge from './bridge.js';
+import { icon } from './icons.js';
+import { $, $$, h, esc, toast, toastErr, modal, confirmBox, promptBox, menu, withBusy, fmtBytes } from './ui.js';
+import { settings, recents, addRecent, removeRecent, updateRecentThumb, applyTheme } from './store.js';
+import { Viewer } from './viewer.js';
+import { Overlay, TOOL_DEFAULTS } from './overlay.js';
+import { EditLayer, FormLayer } from './layers.js';
+import * as tools from './tools.js';
+import * as sign from './sign.js';
+import * as organizer from './organizer.js';
+import * as drive from './drive.js';
+
+applyTheme();
+const app = {
+  tabs: [],
+  active: null,
+  activeTab: () => app.active,
+};
+window.chill = app; // debugging aid
+
+// ===================================================================== document tab
+class DocTab {
+  constructor(res, meta) {
+    this.info = res.info;
+    this.id = res.info.id;
+    this.items = (res.items || []).map((x) => ({ ...x, id: x.id || Math.random().toString(36).slice(2) }));
+    this.path = meta.path || res.info.path || null;
+    this.uri = meta.uri || null;
+    this.isNew = !!meta.isNew;
+    this.name = meta.name || res.info.name || 'Untitled.pdf';
+    this.rev = 1;
+    this.formRev = 0;
+    this.dirty = !!meta.isNew;
+    this.history = [];
+    this.future = [];
+    this.tool = 'hand';
+    this.toolProps = JSON.parse(JSON.stringify(TOOL_DEFAULTS));
+    this.toolProps.addtext = { size: 12, color: '#000000', family: settings.defaultFont };
+    this.ribbon = 'home';
+    this.quality = settings.renderQuality;
+    this.view = 'viewer';
+  }
+  pushHistory(e) {
+    this.history.push(e);
+    if (this.history.length > 200) this.history.shift();
+    this.future = [];
+    refreshChrome();
+  }
+  setDirty(v) {
+    this.dirty = v;
+    renderTabs();
+    refreshChrome();
+  }
+  /** Run an engine mutation; `pages` = list of pages to re-render or 'structure'. */
+  async engineOp(fn, pages, opts = {}) {
+    const itemsBefore = JSON.stringify(this.items);
+    const r = await fn();
+    if (opts.remap) this.overlay.remap(opts.remap);
+    this.history.push({ type: 'engine', itemsBefore, itemsAfter: JSON.stringify(this.items) });
+    this.future = [];
+    this.rev++;
+    if (!opts.keepForms) this.formRev++;
+    this.dirty = true;
+    if (pages === 'structure') {
+      this.info = await bridge.call('info', { doc: this.id });
+      this.viewer.reload();
+      this.overlay.renderAll();
+    } else this.viewer.invalidate(pages);
+    if (this.edit.active) this.edit.setActive(true);
+    renderTabs();
+    refreshChrome();
+    sidebarRefresh(this);
+    return r;
+  }
+  async undo() {
+    const e = this.history.pop();
+    if (!e) return;
+    if (e.type === 'overlay') this.overlay.restore(e.before);
+    else {
+      const r = await bridge.call('undo', { doc: this.id });
+      this.items = JSON.parse(e.itemsBefore);
+      await this.afterEngineHistory(r.info);
+    }
+    this.future.push(e);
+    this.setDirty(true);
+  }
+  async redo() {
+    const e = this.future.pop();
+    if (!e) return;
+    if (e.type === 'overlay') this.overlay.restore(e.after);
+    else {
+      const r = await bridge.call('redo', { doc: this.id });
+      this.items = JSON.parse(e.itemsAfter);
+      await this.afterEngineHistory(r.info);
+    }
+    this.history.push(e);
+    this.setDirty(true);
+  }
+  async afterEngineHistory(info) {
+    const structural = info.pages.length !== this.info.pages.length || info.pages.some((p, i) => p.w !== this.info.pages[i]?.w || p.h !== this.info.pages[i]?.h);
+    this.info = info;
+    this.rev++;
+    this.formRev++;
+    if (structural) this.viewer.reload();
+    else this.viewer.invalidate();
+    this.overlay.deselect();
+    this.overlay.renderAll();
+    if (this.edit.active) this.edit.setActive(true);
+    sidebarRefresh(this);
+  }
+  /** Items ready for saving (drops UI-only fields and pending redaction marks). */
+  exportItems() {
+    return this.items.filter((i) => i.type !== 'redact').map((i) => Object.fromEntries(Object.entries(i).filter(([k]) => !k.startsWith('_'))));
+  }
+}
+
+// ===================================================================== layout
+const root = $('#app');
+root.innerHTML = `
+  <div class="topbar">
+    <div class="brand" data-act="home" title="Home"><img src="/icon.svg" alt=""><span>Chill<b>PDF</b></span></div>
+    <button class="iconbtn mobile-only back-btn hidden" data-act="home">${icon('chevl')}</button>
+    <div class="mobile-only grow ellipsis mtitle" style="font-weight:600"></div>
+    <div class="tabs"></div>
+    <div class="row doc-actions" style="gap:2px">
+      <button class="iconbtn" data-act="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
+      <button class="iconbtn" data-act="redo" title="Redo (Ctrl+Y)">${icon('redo')}</button>
+      <button class="iconbtn" data-act="search" title="Find (Ctrl+F)">${icon('search')}</button>
+      <button class="iconbtn" data-act="save" title="Save (Ctrl+S)">${icon('save')}</button>
+      <button class="iconbtn" data-act="more" title="More">${icon('more')}</button>
+    </div>
+    <button class="iconbtn home-only" data-act="open" title="Open PDF (Ctrl+O)">${icon('open')}</button>
+    <button class="iconbtn home-only" data-act="settings" title="Settings">${icon('settings')}</button>
+  </div>
+  <div class="ribbon hidden"><div class="ribbon-tabs"></div><div class="ribbon-body"></div></div>
+  <div class="workspace"></div>
+  <div class="statusbar hidden"></div>
+  <div class="bottombar hidden"><div class="sheet-tools"></div><div class="modes"></div></div>`;
+const workspace = $('.workspace');
+
+// ===================================================================== ribbon definitions
+const RIBBONS = [
+  {
+    key: 'home',
+    label: 'Home',
+    mobile: 'View',
+    mobileIcon: 'page',
+    items: [
+      { k: 'hand', label: 'Hand', icon: 'hand', tool: 'hand' },
+      { k: 'select', label: 'Select', icon: 'pointer', tool: 'select' },
+      '|',
+      { k: 'zoomout', label: 'Zoom out', icon: 'zoomout', act: (t) => t.viewer.zoomBy(1 / 1.2) },
+      { k: 'zoomin', label: 'Zoom in', icon: 'zoomin', act: (t) => t.viewer.zoomBy(1.2) },
+      { k: 'fitw', label: 'Fit width', icon: 'fitw', act: (t) => t.viewer.applyFit('width') },
+      { k: 'fitp', label: 'Fit page', icon: 'fitp', act: (t) => t.viewer.applyFit('page') },
+      '|',
+      { k: 'night', label: 'Night', icon: 'moon', act: (t) => t.viewer.setNight(!t.viewer.night) },
+      { k: 'speak', label: 'Read aloud', icon: 'speak', act: (t) => tools.readAloud(t) },
+      { k: 'sidebar', label: 'Panel', icon: 'sidebar', desktop: true, act: () => toggleSidebar() },
+      '|',
+      { k: 'print', label: 'Print', icon: 'print', act: (t) => tools.print(t) },
+      { k: 'share', label: 'Share', icon: 'share', act: (t) => tools.shareDoc(t) },
+      { k: 'drive-save', label: 'Save to Drive', icon: 'drive', act: (t) => drive.saveToDrive(t) },
+      { k: 'props', label: 'Properties', icon: 'info', act: (t) => tools.properties(t) },
+    ],
+  },
+  {
+    key: 'comment',
+    label: 'Comment',
+    mobile: 'Comment',
+    mobileIcon: 'comment',
+    items: [
+      { k: 'select', label: 'Select', icon: 'pointer', tool: 'select' },
+      { k: 'highlight', label: 'Highlight', icon: 'highlight', tool: 'highlight' },
+      { k: 'underline', label: 'Underline', icon: 'underline', tool: 'underline' },
+      { k: 'strikeout', label: 'Strikeout', icon: 'strike', tool: 'strikeout' },
+      { k: 'squiggly', label: 'Squiggly', icon: 'squiggly', tool: 'squiggly' },
+      '|',
+      { k: 'pen', label: 'Pen', icon: 'pen', tool: 'pen' },
+      { k: 'marker', label: 'Marker', icon: 'marker', tool: 'marker' },
+      { k: 'rect', label: 'Rectangle', icon: 'square', tool: 'rect' },
+      { k: 'ellipse', label: 'Ellipse', icon: 'circle', tool: 'ellipse' },
+      { k: 'line', label: 'Line', icon: 'line', tool: 'line' },
+      { k: 'arrow', label: 'Arrow', icon: 'arrow', tool: 'arrow' },
+      '|',
+      { k: 'freetext', label: 'Text box', icon: 'textbox', tool: 'freetext' },
+      { k: 'note', label: 'Note', icon: 'note', tool: 'note' },
+      { k: 'stamp', label: 'Stamp', icon: 'stamp', act: (t) => tools.chooseStamp(t) },
+      { k: 'eraser', label: 'Eraser', icon: 'eraser', tool: 'eraser' },
+      '|',
+      { k: 'colour', label: 'Colour', icon: 'palette', act: (t, b) => tools.toolColor(t, b) },
+      { k: 'comments', label: 'Comments', icon: 'comment', act: (t) => showSidebarTab('comments') },
+    ],
+  },
+  {
+    key: 'edit',
+    label: 'Edit',
+    mobile: 'Edit',
+    mobileIcon: 'edit',
+    items: [
+      { k: 'edit', label: 'Edit text & images', icon: 'edit', tool: 'edit' },
+      { k: 'addtext', label: 'Add text', icon: 'text', tool: 'addtext' },
+      { k: 'addimage', label: 'Add image', icon: 'image', act: (t) => tools.addImage(t) },
+      { k: 'whiteout', label: 'Whiteout', icon: 'whiteout', tool: 'whiteout' },
+      '|',
+      { k: 'watermark', label: 'Watermark', icon: 'watermark', act: (t) => tools.watermark(t) },
+      { k: 'header', label: 'Header & footer', icon: 'header', act: (t) => tools.headerFooter(t) },
+      { k: 'numbers', label: 'Page numbers', icon: 'numbers', act: (t) => tools.pageNumbers(t) },
+      { k: 'bates', label: 'Bates', icon: 'bates', act: (t) => tools.bates(t) },
+      { k: 'attach', label: 'Attachments', icon: 'clip', act: (t) => showSidebarTab('attachments') },
+    ],
+  },
+  {
+    key: 'sign',
+    label: 'Fill & Sign',
+    mobile: 'Sign',
+    mobileIcon: 'signature',
+    items: [
+      { k: 'fill', label: 'Fill form', icon: 'form', tool: 'fill' },
+      { k: 'text', label: 'Text', icon: 'text', tool: 'text' },
+      { k: 'check', label: 'Check', icon: 'check', tool: 'check' },
+      { k: 'cross', label: 'Cross', icon: 'cross', tool: 'cross' },
+      { k: 'dot', label: 'Dot', icon: 'dot', tool: 'dot' },
+      { k: 'date', label: 'Date', icon: 'calendar', tool: 'date' },
+      '|',
+      { k: 'signature', label: 'Signature', icon: 'signature', act: (t) => sign.chooseSignature(t, 'signature') },
+      { k: 'initials', label: 'Initials', icon: 'pen', act: (t) => sign.chooseSignature(t, 'initials') },
+      '|',
+      { k: 'digisign', label: 'Digital signature', icon: 'idcard', act: (t) => sign.digitalSign(t) },
+      { k: 'verify', label: 'Verify signatures', icon: 'verify', act: (t) => sign.verifyPanel(t) },
+      { k: 'ids', label: 'Digital IDs', icon: 'key', act: () => sign.manageIds() },
+      { k: 'request', label: 'Request signature', icon: 'send', act: (t) => drive.requestSignature(t) },
+    ],
+  },
+  {
+    key: 'pages',
+    label: 'Pages',
+    mobile: 'Pages',
+    mobileIcon: 'pages',
+    items: [
+      { k: 'organize', label: 'Organize', icon: 'pages', act: (t) => organizer.open(t, app) },
+      { k: 'insert', label: 'Insert blank', icon: 'pageplus', act: (t) => tools.insertBlank(t) },
+      { k: 'insertfile', label: 'Insert from file', icon: 'plus', act: (t) => tools.insertFile(t) },
+      { k: 'rotate', label: 'Rotate', icon: 'rotate', act: (t) => tools.rotateCurrent(t) },
+      { k: 'delete', label: 'Delete', icon: 'trash', act: (t) => tools.deleteCurrent(t) },
+      { k: 'extract', label: 'Extract', icon: 'extract', act: (t) => tools.extract(t) },
+      { k: 'split', label: 'Split', icon: 'scissors', act: (t) => tools.split(t) },
+      { k: 'merge', label: 'Merge', icon: 'merge', act: (t) => tools.mergeInto(t) },
+      { k: 'crop', label: 'Crop', icon: 'crop', act: (t) => tools.crop(t) },
+      { k: 'nup', label: 'N-up', icon: 'layers', act: (t) => tools.nUp(t) },
+    ],
+  },
+  {
+    key: 'protect',
+    label: 'Protect',
+    mobile: 'Protect',
+    mobileIcon: 'shield',
+    items: [
+      { k: 'password', label: 'Password', icon: 'lock', act: (t) => tools.protect(t) },
+      { k: 'unlock', label: 'Remove security', icon: 'unlock', act: (t) => tools.removeSecurity(t) },
+      '|',
+      { k: 'redact', label: 'Mark area', icon: 'redact', tool: 'redact' },
+      { k: 'redact-text', label: 'Mark text', icon: 'strike', tool: 'redact-text' },
+      { k: 'redact-search', label: 'Search & redact', icon: 'search', act: (t) => tools.searchRedact(t) },
+      { k: 'redact-apply', label: 'Apply redactions', icon: 'shield', act: (t) => tools.applyRedactions(t) },
+      '|',
+      { k: 'sanitize', label: 'Sanitize', icon: 'sanitize', act: (t) => tools.sanitize(t) },
+      { k: 'flatten', label: 'Flatten', icon: 'layers', act: (t) => tools.flatten(t) },
+    ],
+  },
+  {
+    key: 'convert',
+    label: 'Convert',
+    mobile: 'Convert',
+    mobileIcon: 'convert',
+    items: [
+      { k: 'ocr', label: 'OCR', icon: 'ocr', act: (t) => tools.ocr(t) },
+      { k: 'compress', label: 'Compress', icon: 'compress', act: (t) => tools.compress(t) },
+      '|',
+      { k: 'toimg', label: 'To images', icon: 'image', act: (t) => tools.toImages(t) },
+      { k: 'totext', label: 'To text', icon: 'text', act: (t) => tools.toText(t) },
+      { k: 'toword', label: 'To Word (Drive)', icon: 'word', act: (t) => drive.pdfToWord(t) },
+      '|',
+      { k: 'scan', label: 'Scan pages', icon: 'scanner', act: (t) => tools.scanInto(t) },
+      { k: 'imgadd', label: 'Images → pages', icon: 'upload', act: (t) => tools.imagesInto(t) },
+    ],
+  },
+];
+const TEXT_BLOCKING = new Set(['pen', 'marker', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'note', 'stamp', 'text', 'check', 'cross', 'dot', 'date', 'whiteout', 'redact', 'place-image', 'eraser', 'edit', 'addtext', 'fill']);
+
+// ===================================================================== chrome rendering
+function renderTabs() {
+  const tabsEl = $('.tabs');
+  tabsEl.innerHTML = '';
+  for (const t of app.tabs) {
+    const e = h(`<div class="tab ${t === app.active ? 'active' : ''}" title="${esc(t.path || t.name)}">${t.dirty ? '<span class="dirty"></span>' : ''}<span class="ellipsis">${esc(t.name)}</span><button class="iconbtn x">${icon('close')}</button></div>`);
+    e.onclick = (ev) => {
+      if (ev.target.closest('.x')) closeTab(t);
+      else activate(t);
+    };
+    e.onauxclick = (ev) => ev.button === 1 && closeTab(t);
+    tabsEl.appendChild(e);
+  }
+  $('.mtitle').textContent = app.active ? app.active.name : '';
+}
+
+function refreshChrome() {
+  const t = app.active;
+  const onHome = !t;
+  $$('.doc-actions, .ribbon, .statusbar, .bottombar').forEach((e) => e.classList.toggle('hidden', onHome));
+  $$('.home-only').forEach((e) => e.classList.toggle('hidden', !onHome));
+  $('.back-btn').classList.toggle('hidden', onHome);
+  $('.brand').classList.toggle('desktop-only', !onHome);
+  if (!t) return;
+  $('[data-act=undo]').disabled = !t.history.length;
+  $('[data-act=redo]').disabled = !t.future.length;
+  renderRibbon();
+  renderStatus();
+}
+
+function renderRibbon() {
+  const t = app.active;
+  if (!t) return;
+  const rt = $('.ribbon-tabs');
+  rt.innerHTML = '';
+  for (const r of RIBBONS) {
+    const b = h(`<button class="ribbon-tab ${t.ribbon === r.key ? 'on' : ''}">${r.label}</button>`);
+    b.onclick = () => switchRibbon(t, r.key);
+    rt.appendChild(b);
+  }
+  const def = RIBBONS.find((r) => r.key === t.ribbon) || RIBBONS[0];
+  const body = $('.ribbon-body');
+  const strip = $('.bottombar .sheet-tools');
+  body.innerHTML = '';
+  strip.innerHTML = '';
+  for (const it of def.items) {
+    if (it === '|') {
+      body.appendChild(h('<div class="rsep"></div>'));
+      continue;
+    }
+    const mk = () => {
+      const b = h(`<button class="rb ${it.tool && t.tool === it.tool ? 'on' : ''}" title="${esc(it.label)}">${icon(it.icon)}<span>${esc(it.label)}</span></button>`);
+      b.onclick = () => (it.tool ? setTool(t, it.tool) : Promise.resolve(it.act(t, b)).catch(toastErr));
+      return b;
+    };
+    body.appendChild(mk());
+    if (!it.desktop) strip.appendChild(mk());
+  }
+  const modes = $('.bottombar .modes');
+  modes.innerHTML = '';
+  for (const r of RIBBONS) {
+    const b = h(`<button class="${t.ribbon === r.key ? 'on' : ''}">${icon(r.mobileIcon)}<span>${r.mobile}</span></button>`);
+    b.onclick = () => switchRibbon(t, r.key);
+    modes.appendChild(b);
+  }
+}
+
+function switchRibbon(t, key) {
+  t.ribbon = key;
+  const defaults = { home: 'hand', comment: 'select', edit: 'edit', sign: t.info.has_form ? 'fill' : 'select', pages: t.tool, protect: 'select', convert: t.tool };
+  if (key === 'pages' && bridge.isMobile) {
+    renderRibbon();
+    return organizer.open(t, app);
+  }
+  setTool(t, defaults[key] || 'hand');
+}
+
+function setTool(t, tool, quiet) {
+  t.tool = tool;
+  t.mode = { blocksText: TEXT_BLOCKING.has(tool), blocksLinks: tool !== 'hand' && tool !== 'select' };
+  t.viewer.setTextSelectable(!TEXT_BLOCKING.has(tool));
+  t.edit.setActive(tool === 'edit' || tool === 'addtext');
+  t.forms.setActive(tool === 'fill' || (t.info.has_form && (tool === 'hand' || tool === 'select')));
+  if (tool !== 'select' && tool !== 'hand') t.overlay.deselect();
+  t.overlay.renderAll();
+  for (const p of t.viewer.pages) p.layers.querySelector('svg.overlay')?.classList.toggle('drawing', t.overlay.isDrawingTool());
+  t.viewer.el.style.cursor = tool === 'hand' ? 'grab' : '';
+  if (!quiet) {
+    const hints = { highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
+    if (hints[tool]) toast(hints[tool], '', 2200);
+  }
+  renderRibbon();
+}
+app.setTool = setTool;
+
+function renderStatus() {
+  const t = app.active;
+  const sb = $('.statusbar');
+  if (!t) return;
+  sb.innerHTML = `
+    <button class="iconbtn" data-s="prev" title="Previous page">${icon('chevu')}</button>
+    <input class="pg" value="${t.viewer.cur + 1}"> <span class="muted">/ ${t.info.pages.length}</span>
+    <button class="iconbtn" data-s="next" title="Next page">${icon('chevd')}</button>
+    <span class="grow"></span>
+    <span class="muted small">${t.info.encrypted ? '🔒 Protected · ' : ''}${t.info.signatures ? `✍ ${t.info.signatures} signature(s) · ` : ''}${t.items.length ? `${t.items.length} markup · ` : ''}</span>
+    <button class="iconbtn" data-s="out" title="Zoom out">${icon('zoomout')}</button>
+    <span class="small zv" style="min-width:44px;text-align:center;cursor:pointer" title="Zoom presets">${Math.round(t.viewer.zoom * 100)}%</span>
+    <button class="iconbtn" data-s="in" title="Zoom in">${icon('zoomin')}</button>
+    <button class="iconbtn" data-s="fitw" title="Fit width">${icon('fitw')}</button>
+    <button class="iconbtn" data-s="fitp" title="Fit page">${icon('fitp')}</button>`;
+  $('.pg', sb).onchange = (e) => t.viewer.goto(+e.target.value - 1);
+  sb.onclick = (e) => {
+    const s = e.target.closest('[data-s]')?.dataset.s;
+    if (s === 'prev') t.viewer.goto(t.viewer.cur - 1);
+    if (s === 'next') t.viewer.goto(t.viewer.cur + 1);
+    if (s === 'in') t.viewer.zoomBy(1.2);
+    if (s === 'out') t.viewer.zoomBy(1 / 1.2);
+    if (s === 'fitw') t.viewer.applyFit('width');
+    if (s === 'fitp') t.viewer.applyFit('page');
+    if (e.target.closest('.zv'))
+      menu(e.target, [50, 75, 100, 125, 150, 200, 300, 400].map((z) => ({ label: `${z}%`, action: () => { t.viewer.fitMode = null; t.viewer.setZoom(z / 100); } })));
+  };
+}
+
+// ===================================================================== sidebar
+function buildSidebar(t) {
+  const sb = h(`<div class="sidebar ${settings.showSidebar ? '' : 'hidden-panel'}">
+    <div class="side-tabs">
+      <button class="iconbtn on" data-st="thumbs" title="Pages">${icon('pages')}</button>
+      <button class="iconbtn" data-st="outline" title="Bookmarks">${icon('bookmark')}</button>
+      <button class="iconbtn" data-st="comments" title="Comments">${icon('comment')}</button>
+      <button class="iconbtn" data-st="attachments" title="Attachments">${icon('clip')}</button>
+      <button class="iconbtn" data-st="signatures" title="Signatures">${icon('verify')}</button>
+    </div><div class="side-body"></div></div>`);
+  sb.querySelector('.side-tabs').onclick = (e) => {
+    const b = e.target.closest('[data-st]');
+    if (b) showSidebarTab(b.dataset.st, t);
+  };
+  t.sidebarTab = 'thumbs';
+  return sb;
+}
+function toggleSidebar() {
+  settings.showSidebar = !settings.showSidebar;
+  for (const t of app.tabs) t.sidebar.classList.toggle('hidden-panel', !settings.showSidebar);
+  app.active?.viewer.layout();
+}
+function showSidebarTab(key, t = app.active) {
+  if (!t) return;
+  if (!settings.showSidebar && !bridge.isMobile) toggleSidebar();
+  t.sidebarTab = key;
+  $$('.side-tabs .iconbtn', t.sidebar).forEach((b) => b.classList.toggle('on', b.dataset.st === key));
+  if (bridge.isMobile) return mobileSidebar(t, key);
+  sidebarRefresh(t);
+}
+async function mobileSidebar(t, key) {
+  const body = h('<div style="max-height:60vh;overflow:auto"></div>');
+  await fillSidebar(t, key, body, true);
+  modal({ title: { thumbs: 'Pages', outline: 'Bookmarks', comments: 'Comments', attachments: 'Attachments', signatures: 'Signatures' }[key], body });
+}
+async function sidebarRefresh(t) {
+  if (!t?.sidebar) return;
+  const body = $('.side-body', t.sidebar);
+  await fillSidebar(t, t.sidebarTab, body);
+}
+async function fillSidebar(t, key, body, closeOnPick) {
+  body.innerHTML = '';
+  const pick = () => closeOnPick && document.querySelector('.backdrop .x')?.click();
+  if (key === 'thumbs') {
+    const wrap = h('<div class="thumbs"></div>');
+    t.info.pages.forEach((p, i) => {
+      const scale = Math.min(150 / p.w, 190 / p.h);
+      const th = h(`<div class="thumb ${i === t.viewer.cur ? 'cur' : ''}" data-i="${i}"><img loading="lazy" width="${Math.round(p.w * scale)}" height="${Math.round(p.h * scale)}" src="${bridge.renderUrl(t.id, i, scale * (devicePixelRatio || 1), t.rev, null, true)}"><div class="num">${i + 1}</div></div>`);
+      th.onclick = () => {
+        t.viewer.goto(i, true);
+        pick();
+      };
+      wrap.appendChild(th);
+    });
+    body.appendChild(wrap);
+  } else if (key === 'outline') {
+    const ol = await bridge.call('outline', { doc: t.id }).catch(() => []);
+    if (!ol.length) body.innerHTML = '<div class="empty small">No bookmarks in this document</div>';
+    const walk = (items, depth) =>
+      items.forEach((b) => {
+        const e = h(`<div class="outline-item ellipsis" style="padding-left:${8 + depth * 14}px">${esc(b.title)}</div>`);
+        e.onclick = () => {
+          if (b.page >= 0) t.viewer.goto(b.page, true);
+          pick();
+        };
+        body.appendChild(e);
+        walk(b.children, depth + 1);
+      });
+    walk(ol, 0);
+  } else if (key === 'comments') {
+    const list = t.items.filter((i) => i.type !== 'redact');
+    if (!list.length) body.innerHTML = '<div class="empty small">No comments or markup yet. Use the Comment tools to add some.</div>';
+    const names = { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikeout', squiggly: 'Squiggly', ink: 'Drawing', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', arrow: 'Arrow', freetext: 'Text box', note: 'Note', stamp: 'Stamp', text: 'Text', date: 'Date', symbol: 'Mark', signature: 'Signature', initials: 'Initials', image: 'Image', whiteout: 'Whiteout' };
+    for (const it of list.sort((a, b) => a.page - b.page)) {
+      const desc = it.contents || it.text || it.label || '';
+      const e = h(`<div class="list-item"><div class="row small"><span class="swatch" style="width:12px;height:12px;background:${esc(it.color || '#888')}"></span><b>${names[it.type] || it.type}</b><span class="grow"></span><span class="muted tiny">p.${it.page + 1}</span></div>${desc ? `<div class="small" style="margin-top:4px">${esc(desc).slice(0, 160)}</div>` : ''}<div class="tiny muted" style="margin-top:3px">${esc(it.author || '')}</div></div>`);
+      e.onclick = () => {
+        t.viewer.goto(it.page, true, (it.rect || it.quads?.[0] || { y: 0 }).y);
+        setTimeout(() => t.overlay.select(it), 250);
+        pick();
+      };
+      body.appendChild(e);
+    }
+  } else if (key === 'attachments') {
+    const list = await bridge.call('attachments', { doc: t.id }).catch(() => []);
+    const add = h(`<button class="btn sm" style="width:100%;margin-bottom:10px">${icon('plus')} Attach file</button>`);
+    add.onclick = async () => {
+      const f = await bridge.pickFiles({ accept: '*/*', kind: 'any' });
+      if (!f.length) return;
+      await t.engineOp(() => bridge.call('attachment_add', { doc: t.id, path: f[0].path, name: f[0].name }), []).catch(toastErr);
+      sidebarRefresh(t);
+    };
+    body.appendChild(add);
+    if (!list.length) body.appendChild(h('<div class="empty small">No attached files</div>'));
+    for (const a of list) {
+      const e = h(`<div class="list-item"><div class="row"><span class="grow ellipsis small"><b>${esc(a.name)}</b></span><span class="tiny muted">${fmtBytes(a.size)}</span></div><div class="row" style="margin-top:6px"><button class="btn sm" data-a="save">Save</button><button class="btn sm ghost" data-a="del">Remove</button></div></div>`);
+      e.onclick = async (ev) => {
+        const act = ev.target.closest('[data-a]')?.dataset.a;
+        if (act === 'save') {
+          const tg = await bridge.saveTarget(a.name, 'any');
+          if (!tg) return;
+          await bridge.call('attachment_save', { doc: t.id, index: a.index, out: tg.path });
+          await bridge.finishSave(tg);
+        } else if (act === 'del') {
+          await t.engineOp(() => bridge.call('attachment_delete', { doc: t.id, index: a.index }), []);
+          sidebarRefresh(t);
+        }
+      };
+      body.appendChild(e);
+    }
+  } else if (key === 'signatures') {
+    await sign.renderSignatureList(t, body);
+  }
+}
+
+// ===================================================================== tabs lifecycle
+function buildTab(t) {
+  t.el = h('<div class="workspace-doc" style="display:flex;flex:1;min-width:0;min-height:0"></div>');
+  t.sidebar = buildSidebar(t);
+  const main = h('<div style="flex:1;display:flex;flex-direction:column;min-width:0;position:relative"></div>');
+  const vEl = h('<div class="viewer" tabindex="0"></div>');
+  main.appendChild(vEl);
+  t.el.appendChild(t.sidebar);
+  t.el.appendChild(main);
+  workspace.appendChild(t.el);
+  t.viewer = new Viewer(t, vEl);
+  t.overlay = new Overlay(t, t.viewer, app);
+  t.edit = new EditLayer(t, t.viewer, app);
+  t.forms = new FormLayer(t, t.viewer, app);
+  t.viewer.on('page', (i) => {
+    if (t === app.active) {
+      const pg = $('.statusbar .pg');
+      if (pg && document.activeElement !== pg) pg.value = i + 1;
+      $$('.thumb', t.sidebar).forEach((e) => e.classList.toggle('cur', +e.dataset.i === i));
+      $(`.thumb[data-i="${i}"]`, t.sidebar)?.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  t.viewer.on('zoom', () => t === app.active && renderStatus());
+  t.viewer.on('external', async (url) => {
+    if (await confirmBox('Open link?', `<div class="small" style="word-break:break-all">${esc(url)}</div>`, 'Open')) bridge.openExternal(url);
+  });
+  // first-page thumbnail for the recent list
+  const once = () => {
+    const p = t.viewer.pages[0];
+    if (!p?.img) return setTimeout(once, 400);
+    try {
+      const c = document.createElement('canvas');
+      const s = 180 / p.img.naturalWidth;
+      c.width = 180;
+      c.height = Math.round(p.img.naturalHeight * s);
+      c.getContext('2d').drawImage(p.img, 0, 0, c.width, c.height);
+      if (t.path) updateRecentThumb(t.path, c.toDataURL('image/jpeg', 0.7));
+    } catch {
+      /* cross-origin render in some setups */
+    }
+  };
+  setTimeout(once, 600);
+  setTool(t, t.info.has_form ? 'fill' : 'hand', true);
+  requestAnimationFrame(() => t.viewer.applyFit(bridge.isMobile ? 'width' : t.info.pages[0]?.w > t.info.pages[0]?.h ? 'width' : 'width'));
+  sidebarRefresh(t);
+}
+
+function activate(t) {
+  app.active = t;
+  $('.home')?.remove();
+  for (const x of app.tabs) x.el.style.display = x === t ? 'flex' : 'none';
+  document.querySelectorAll('.ctxbar').forEach((e) => e.remove());
+  renderTabs();
+  refreshChrome();
+  t?.viewer.layout();
+}
+
+async function closeTab(t) {
+  if (t.dirty) {
+    const r = await modal({ title: 'Save changes?', body: `<div>Save changes to <b>${esc(t.name)}</b> before closing?</div>`, buttons: [{ label: 'Cancel', value: 'cancel' }, { label: "Don't save", value: 'discard' }, { label: 'Save', kind: 'primary', value: 'save' }] });
+    if (r === 'cancel' || r == null) return;
+    if (r === 'save' && !(await save(t))) return;
+  }
+  await bridge.call('close', { doc: t.id }).catch(() => {});
+  t.viewer.destroy();
+  t.el.remove();
+  app.tabs = app.tabs.filter((x) => x !== t);
+  document.querySelectorAll('.ctxbar').forEach((e) => e.remove());
+  if (app.active === t) {
+    const n = app.tabs[app.tabs.length - 1];
+    if (n) activate(n);
+    else showHome();
+  } else renderTabs();
+}
+
+export function addTab(res, meta) {
+  const t = new DocTab(res, meta);
+  app.tabs.push(t);
+  buildTab(t);
+  activate(t);
+  if (res.items?.length) toast(`${res.items.length} ChillPDF annotation(s) restored for editing`);
+  return t;
+}
+app.addTab = addTab;
+
+// ===================================================================== open / save
+export async function openPath(path, name, extra = {}) {
+  const existing = app.tabs.find((t) => t.path === path);
+  if (existing) return activate(existing);
+  let password;
+  for (;;) {
+    try {
+      const res = await withBusy('Opening…', () => bridge.call('open', { path, password }));
+      const t = addTab(res, { path, name: name || res.info.name, uri: extra.uri });
+      if (password) {
+        t.info.password_known = true;
+        toast('Unlocked. The password will be kept when saving unless you remove it in Protect.');
+      }
+      addRecent({ path, name: t.name, uri: extra.uri || null, pages: res.info.pages.length, driveId: extra.driveId || null });
+      return t;
+    } catch (e) {
+      if (String(e.message).includes('PASSWORD_REQUIRED')) {
+        password = await promptBox(password ? 'Wrong password — try again' : 'Password required', `“${name || path.split(/[\\/]/).pop()}” is protected. Enter the password to open it.`, '', 'password');
+        if (password == null) return null;
+        continue;
+      }
+      toastErr(e);
+      return null;
+    }
+  }
+}
+app.openPath = openPath;
+
+export async function openDialog() {
+  const files = await bridge.pickPdf(true).catch((e) => (toastErr(e), []));
+  for (const f of files) await openPath(f.path, f.name, { uri: f.uri });
+}
+app.openDialog = openDialog;
+
+async function confirmRedactions(t) {
+  const pending = t.items.filter((i) => i.type === 'redact');
+  if (!pending.length) return true;
+  const r = await modal({ title: 'Unapplied redactions', body: `<div>${pending.length} area(s) are marked for redaction but not applied yet. Marked content is <b>not removed</b> until you apply.</div>`, buttons: [{ label: 'Cancel', value: null }, { label: 'Save without', value: 'skip' }, { label: 'Apply & save', kind: 'danger', value: 'apply' }] });
+  if (r == null) return false;
+  if (r === 'apply') await tools.applyRedactions(t, true);
+  return true;
+}
+
+/** Save to the current file (or Save As when new/not writable). */
+export async function save(t = app.active, opts = {}) {
+  if (!t) return false;
+  if (!(await confirmRedactions(t))) return false;
+  let target = null;
+  if (!t.isNew && t.path && !opts.saveAs) target = await bridge.saveInPlace(t);
+  if (!target) target = await bridge.saveTarget(t.name.replace(/\.pdf$/i, '') + '.pdf');
+  if (!target) return false;
+  return exportTo(t, target, opts);
+}
+app.save = save;
+
+export async function exportTo(t, target, opts = {}) {
+  try {
+    const r = await withBusy('Saving…', () =>
+      bridge.call('export', {
+        doc: t.id,
+        out: target.path,
+        optimize: !!opts.optimize,
+        mark_saved: opts.markSaved !== false,
+        opts: { items: t.exportItems(), author: settings.author, flatten: !!opts.flatten, encrypt: opts.encrypt || null, sanitize: opts.sanitize || null, keep_password: opts.keepPassword ?? true, meta: opts.meta || {} },
+        sign: opts.sign || null,
+      }),
+    );
+    await bridge.finishSave(target);
+    if (opts.markSaved !== false) {
+      if (target.finalize !== 'download') {
+        t.path = target.final_path || target.path;
+        t.uri = target.uri || t.uri;
+        t.name = target.name || t.path.split(/[\\/]/).pop();
+        t.isNew = false;
+        addRecent({ path: t.path, name: t.name, uri: t.uri, pages: t.info.pages.length });
+      }
+      t.setDirty(false);
+    }
+    toast(`Saved ${t.name} (${fmtBytes(r.size)})`, 'ok');
+    return true;
+  } catch (e) {
+    toastErr(e);
+    return false;
+  }
+}
+app.exportTo = exportTo;
+
+// ===================================================================== home
+function showHome() {
+  app.active = null;
+  for (const x of app.tabs) x.el.style.display = 'none';
+  $('.home')?.remove();
+  const home = h('<div class="home"></div>');
+  const toolsList = [
+    ['Merge PDFs', 'merge', '#7c3aed', () => tools.mergeFiles()],
+    ['Split PDF', 'scissors', '#db2777', () => tools.pickThen((t) => tools.split(t))],
+    ['Compress', 'compress', '#059669', () => tools.pickThen((t) => tools.compress(t))],
+    ['Protect', 'lock', '#dc2626', () => tools.pickThen((t) => tools.protect(t))],
+    ['Unlock', 'unlock', '#ea580c', () => tools.pickThen((t) => tools.removeSecurity(t))],
+    ['Sign', 'signature', '#2563eb', () => tools.pickThen((t) => sign.chooseSignature(t, 'signature'))],
+    ['Redact', 'redact', '#111827', () => tools.pickThen((t) => tools.searchRedact(t))],
+    ['OCR', 'ocr', '#0891b2', () => tools.pickThen((t) => tools.ocr(t))],
+    ['Images → PDF', 'image', '#ca8a04', () => tools.imagesToPdf()],
+    ['PDF → Images', 'download', '#65a30d', () => tools.pickThen((t) => tools.toImages(t))],
+    ['Office → PDF', 'convert', '#4f46e5', () => drive.officeToPdf()],
+    ['PDF → Word', 'word', '#1d4ed8', () => tools.pickThen((t) => drive.pdfToWord(t))],
+    ['Organize pages', 'pages', '#0d9488', () => tools.pickThen((t) => organizer.open(t, app))],
+    ['Watermark', 'watermark', '#64748b', () => tools.pickThen((t) => tools.watermark(t))],
+    ['Digital IDs', 'key', '#9333ea', () => sign.manageIds()],
+    ['Verify signature', 'verify', '#16a34a', () => tools.pickThen((t) => sign.verifyPanel(t))],
+  ];
+  const isAndroid = bridge.platform === 'android';
+  home.innerHTML = `
+    <div class="hero">
+      <div class="card" data-h="open"><div class="ic">${icon('open')}</div><div><b>Open PDF</b><span class="small muted">From this ${isAndroid ? 'phone' : 'computer'}</span></div></div>
+      <div class="card" data-h="scan"><div class="ic">${icon(isAndroid ? 'camera' : 'scanner')}</div><div><b>Scan document</b><span class="small muted">${isAndroid ? 'Camera with edge detection' : 'Flatbed / feeder scanner'}</span></div></div>
+      <div class="card" data-h="create"><div class="ic">${icon('pageplus')}</div><div><b>Create PDF</b><span class="small muted">Blank, images or Office files</span></div></div>
+      <div class="card" data-h="drive"><div class="ic">${icon('drive')}</div><div><b>Google Drive</b><span class="small muted">Your personal cloud</span></div></div>
+    </div>
+    <h2>Tools</h2><div class="toolgrid"></div>
+    <div class="row"><h2 class="grow">Recent files</h2>${recents().length ? '<button class="btn sm ghost" data-h="clear">Clear</button>' : ''}</div>
+    <div class="recent"></div>`;
+  const grid = $('.toolgrid', home);
+  for (const [label, ic, col, fn] of toolsList) {
+    const e = h(`<div class="tool"><div class="ic" style="background:${col}">${icon(ic)}</div><span>${label}</span></div>`);
+    e.onclick = () => Promise.resolve(fn()).catch(toastErr);
+    grid.appendChild(e);
+  }
+  const rec = $('.recent', home);
+  const list = recents();
+  if (!list.length) rec.outerHTML = `<div class="empty">No recent files yet. ${bridge.isMobile ? 'Tap <b>Open PDF</b>' : 'Open a PDF or drag one here'} to get started.</div>`;
+  for (const r of list) {
+    const e = h(`<div class="rc" title="${esc(r.path)}"><div class="th">${r.thumb ? `<img src="${r.thumb}" alt="">` : icon('pdf')}</div><div class="nm ellipsis">${esc(r.name)}</div><div class="tiny muted">${new Date(r.at).toLocaleString()}${r.pages ? ` · ${r.pages} p` : ''}</div><button class="iconbtn rm" title="Remove">${icon('close')}</button></div>`);
+    e.onclick = (ev) => {
+      if (ev.target.closest('.rm')) {
+        removeRecent(r.path);
+        showHome();
+        return;
+      }
+      openPath(r.path, r.name, { uri: r.uri });
+    };
+    rec?.appendChild?.(e);
+  }
+  home.onclick = (e) => {
+    const a = e.target.closest('[data-h]')?.dataset.h;
+    if (a === 'open') openDialog();
+    if (a === 'scan') tools.scanNew().catch(toastErr);
+    if (a === 'create') tools.createMenu(e.target.closest('.card'));
+    if (a === 'drive') drive.browse().catch(toastErr);
+    if (a === 'clear') {
+      for (const r of recents()) removeRecent(r.path);
+      showHome();
+    }
+  };
+  workspace.appendChild(home);
+  renderTabs();
+  refreshChrome();
+}
+app.showHome = showHome;
+
+// ===================================================================== global actions
+root.addEventListener('click', (e) => {
+  const a = e.target.closest('[data-act]')?.dataset.act;
+  if (!a) return;
+  const t = app.active;
+  if (a === 'home') showHome();
+  if (a === 'open') openDialog();
+  if (a === 'settings') tools.settingsDialog();
+  if (!t) return;
+  if (a === 'undo') t.undo().catch(toastErr);
+  if (a === 'redo') t.redo().catch(toastErr);
+  if (a === 'save') save(t);
+  if (a === 'search') openSearch(t);
+  if (a === 'more')
+    menu(e.target.closest('button'), [
+      { label: 'Save', icon: 'save', kbd: 'Ctrl+S', action: () => save(t) },
+      { label: 'Save as…', icon: 'saveas', kbd: 'Ctrl+Shift+S', action: () => save(t, { saveAs: true }) },
+      { label: 'Save a copy to Google Drive', icon: 'drive', action: () => drive.saveToDrive(t) },
+      { label: 'Share', icon: 'share', action: () => tools.shareDoc(t) },
+      { label: 'Print', icon: 'print', kbd: 'Ctrl+P', action: () => tools.print(t) },
+      '-',
+      { label: 'Open…', icon: 'open', kbd: 'Ctrl+O', action: () => openDialog() },
+      { label: 'Pages panel', icon: 'pages', action: () => showSidebarTab('thumbs') },
+      { label: 'Bookmarks', icon: 'bookmark', action: () => showSidebarTab('outline') },
+      { label: 'Comments', icon: 'comment', action: () => showSidebarTab('comments') },
+      { label: 'Signatures', icon: 'verify', action: () => showSidebarTab('signatures') },
+      { label: 'Document properties', icon: 'info', action: () => tools.properties(t) },
+      '-',
+      { label: 'Settings', icon: 'settings', action: () => tools.settingsDialog() },
+      { label: 'Close document', icon: 'close', action: () => closeTab(t) },
+    ]);
+});
+
+function openSearch(t) {
+  const host = t.viewer.el.parentElement;
+  let bar = $('.searchbar', host);
+  if (bar) {
+    $('input', bar).focus();
+    return;
+  }
+  bar = h(`<div class="searchbar"><input type="search" placeholder="Find in document"><span class="small muted cnt" style="min-width:52px;text-align:center"></span>
+    <button class="iconbtn" data-k="prev">${icon('chevu')}</button><button class="iconbtn" data-k="next">${icon('chevd')}</button>
+    <button class="iconbtn" data-k="opts" title="Options">${icon('settings')}</button><button class="iconbtn" data-k="close">${icon('close')}</button></div>`);
+  host.appendChild(bar);
+  const inp = $('input', bar);
+  const st = { hits: [], idx: -1, q: '', case: false, word: false };
+  const run = async () => {
+    const q = inp.value.trim();
+    if (!q) {
+      st.hits = [];
+      t.viewer.setSearch([], -1);
+      $('.cnt', bar).textContent = '';
+      return;
+    }
+    if (q !== st.q || st.dirty) {
+      st.q = q;
+      st.dirty = false;
+      st.hits = await bridge.call('search', { doc: t.id, q, case: st.case, word: st.word });
+      st.idx = st.hits.findIndex((m) => m.page >= t.viewer.cur);
+      if (st.idx < 0) st.idx = 0;
+    }
+    $('.cnt', bar).textContent = st.hits.length ? `${st.idx + 1}/${st.hits.length}` : '0';
+    t.viewer.setSearch(st.hits, st.idx);
+    if (st.hits[st.idx]) t.viewer.goto(st.hits[st.idx].page, false, st.hits[st.idx].rects[0]?.y);
+    t.viewer.setSearch(st.hits, st.idx);
+  };
+  let timer;
+  inp.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(run, 280);
+  };
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      if (st.hits.length && inp.value.trim() === st.q) st.idx = (st.idx + (e.shiftKey ? -1 : 1) + st.hits.length) % st.hits.length;
+      run();
+    }
+    if (e.key === 'Escape') bar.querySelector('[data-k=close]').click();
+  };
+  bar.onclick = (e) => {
+    const k = e.target.closest('[data-k]')?.dataset.k;
+    if (k === 'next' && st.hits.length) {
+      st.idx = (st.idx + 1) % st.hits.length;
+      run();
+    }
+    if (k === 'prev' && st.hits.length) {
+      st.idx = (st.idx - 1 + st.hits.length) % st.hits.length;
+      run();
+    }
+    if (k === 'opts')
+      menu(e.target, [
+        { label: `${st.case ? '✓ ' : ''}Match case`, action: () => ((st.case = !st.case), (st.dirty = true), run()) },
+        { label: `${st.word ? '✓ ' : ''}Whole words`, action: () => ((st.word = !st.word), (st.dirty = true), run()) },
+        { label: 'Highlight all results', icon: 'highlight', action: () => st.hits.length && (st.hits.forEach((m) => t.overlay.addMarkup('highlight', m.page, m.rects, m.text)), toast(`${st.hits.length} highlights added`)) },
+        { label: 'Mark all for redaction', icon: 'redact', action: () => st.hits.length && (st.hits.forEach((m) => t.overlay.addMarkup('redact-text', m.page, m.rects, m.text)), toast(`${st.hits.length} redaction marks added`)) },
+      ]);
+    if (k === 'close') {
+      bar.remove();
+      t.viewer.setSearch([], -1);
+    }
+  };
+  inp.focus();
+}
+
+document.addEventListener('keydown', (e) => {
+  const t = app.active;
+  const mod = e.ctrlKey || e.metaKey;
+  const inField = e.target.closest?.('input, textarea, [contenteditable=true], select');
+  if (mod && e.key.toLowerCase() === 'o') {
+    e.preventDefault();
+    openDialog();
+  }
+  if (!t) return;
+  if (mod && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    save(t, { saveAs: e.shiftKey });
+  }
+  if (mod && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    openSearch(t);
+  }
+  if (mod && e.key.toLowerCase() === 'p') {
+    e.preventDefault();
+    tools.print(t);
+  }
+  if (mod && e.key.toLowerCase() === 'w') {
+    e.preventDefault();
+    closeTab(t);
+  }
+  if (inField) return;
+  if (mod && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    (e.shiftKey ? t.redo() : t.undo()).catch(toastErr);
+  }
+  if (mod && e.key.toLowerCase() === 'y') {
+    e.preventDefault();
+    t.redo().catch(toastErr);
+  }
+  if (mod && (e.key === '=' || e.key === '+')) {
+    e.preventDefault();
+    t.viewer.zoomBy(1.2);
+  }
+  if (mod && e.key === '-') {
+    e.preventDefault();
+    t.viewer.zoomBy(1 / 1.2);
+  }
+  if (mod && e.key === '0') {
+    e.preventDefault();
+    t.viewer.applyFit('width');
+  }
+  if (!mod) {
+    if (e.key === 'PageDown') t.viewer.goto(t.viewer.cur + 1);
+    if (e.key === 'PageUp') t.viewer.goto(t.viewer.cur - 1);
+    if (e.key === 'Home' && !t.overlay.sel) t.viewer.goto(0);
+    if (e.key === 'End' && !t.overlay.sel) t.viewer.goto(t.info.pages.length - 1);
+    if ((e.key === 'Delete' || e.key === 'Backspace') && t.edit.active) t.edit.deleteSelected();
+    const keyTools = { h: 'hand', v: 'select', e: 'edit', p: 'pen', t: 'freetext' };
+    if (keyTools[e.key] && !t.overlay.sel) setTool(t, keyTools[e.key]);
+  }
+});
+
+// drag & drop (desktop browsers / Tauri webview file drop in dev)
+let dz;
+window.addEventListener('dragover', (e) => {
+  if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+  e.preventDefault();
+  if (!dz) {
+    dz = h('<div class="dropzone">Drop PDF files to open</div>');
+    document.body.appendChild(dz);
+  }
+});
+window.addEventListener('dragleave', (e) => {
+  if (e.relatedTarget == null && dz) {
+    dz.remove();
+    dz = null;
+  }
+});
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  dz?.remove();
+  dz = null;
+  if (bridge.isTauri) return; // Tauri delivers native paths via the open-files event
+  for (const f of e.dataTransfer.files) {
+    if (!/\.pdf$/i.test(f.name)) continue;
+    const up = await bridge.uploadFile(f);
+    await openPath(up.path, f.name);
+  }
+});
+
+window.addEventListener('beforeunload', (e) => {
+  if (app.tabs.some((t) => t.dirty) && !bridge.isTauri) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// hooks used by other modules
+app.onItemsChanged = (t) => {
+  if (t === app.active) renderStatus();
+  if (t.sidebarTab === 'comments') sidebarRefresh(t);
+};
+app.speak = (text) => bridge.speak(text);
+app.signField = (t, page, rect) => sign.digitalSign(t, { page, rect });
+app.sidebarRefresh = sidebarRefresh;
+app.refreshChrome = refreshChrome;
+app.closeTab = closeTab;
+app.activate = activate;
+tools.init(app);
+sign.init(app);
+organizer.init(app);
+drive.init(app);
+
+// ===================================================================== start
+showHome();
+(async () => {
+  try {
+    const files = await bridge.launchFiles();
+    for (const f of files || []) await openPath(f.path, f.name, { uri: f.uri });
+  } catch (e) {
+    console.warn(e);
+  }
+  bridge.onOpenRequest(async (files) => {
+    for (const f of files || []) await openPath(f.path, f.name, { uri: f.uri });
+  });
+  // Android delivers "Open with" / "Share" files while the app is running: check on resume.
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState !== 'visible' || !bridge.isTauri) return;
+    const files = await bridge.launchFiles().catch(() => []);
+    for (const f of files || []) await openPath(f.path, f.name, { uri: f.uri });
+  });
+  const q = new URLSearchParams(location.search).get('open');
+  if (q) openPath(q, q.split('/').pop());
+})();

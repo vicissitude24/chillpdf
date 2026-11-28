@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/chillpdf-core", "crates/chillpdf-dev", "src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+authors = ["Jorge Maravilla"]
+edition = "2021"
+license = "Proprietary"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

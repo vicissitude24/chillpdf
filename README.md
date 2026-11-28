@@ -1,0 +1,84 @@
+# ChillPDF
+
+**Author:** Jorge Maravilla · Version 1.0.0
+
+ChillPDF is a fast PDF viewer and editor for **Windows** and **Android** built from one codebase. Most work happens on your device; Google Drive is contacted only when you use a Drive feature.
+
+- **Engine:** Rust with Google's PDFium for rendering and editing, lopdf for annotations, encryption and signing, and RustCrypto.
+- **App shell:** Tauri 2. Uses WebView2 on Windows and Android System WebView on phones, so the installers are small and the app starts quickly.
+
+---
+
+## Features (v1)
+
+| Area | What you get |
+|---|---|
+| **View** | Fast native rendering with sharp zoom at any level. Continuous scroll, fit width/page, pinch and Ctrl+wheel zoom. Night mode, thumbnails, bookmarks, links, search (match case / whole word), read aloud, tabs for several documents. |
+| **Comment** | Highlight, underline, strikeout and squiggly (drag over text). Pen, marker, rectangle, ellipse, line, arrow, text box, sticky note, stamps (built-in, custom, or with your name and date), eraser, comment list. All saved as **standard PDF annotations** that Acrobat and PDFelement show correctly. ChillPDF can re-edit them later. |
+| **Edit (1:1)** | Click any line of text and retype it in place. ChillPDF keeps the **original embedded font, size, colour and position**. If that font lacks a character you type, it uses the same font installed on the PC, or a metric-compatible one (Carlito = Calibri, Liberation = Arial/Times/Courier). You can also move or delete text, move/resize/replace/extract images, recolour graphics, and add text (Montserrat by default) or images. Plus whiteout, watermark, header & footer, page numbers, Bates numbering, and file attachments. |
+| **Fill & Sign** | Fill AcroForm fields (text, checkbox, radio, dropdown). Text, ✓ ✗ • marks and dates. Handwritten signatures and initials (draw, type with script fonts, or upload with background removal), saved in your signature library. |
+| **Digital signatures** | Create a self-signed RSA-2048 Digital ID or import a `.p12`/`.pfx` from a certificate authority. Signatures are CMS/PKCS#7 detached SHA-256 (with signing-certificate-v2) and can show your handwritten signature. Certification signatures (DocMDP) are supported. Signatures can be verified, including tamper detection and whether later changes were made. You can manage trusted certificates and export your certificate or a backup. |
+| **Protect** | Password protection with **AES-256 (PDF 2.0, revision 6)** and permissions (print, copy, edit, comment, forms, assemble). Remove security. **True redaction**: marked text, image pixels and graphics are removed from the file, not just covered. You can mark areas, mark text, or use **Search & redact** with personal-data patterns (email, phone, PH TIN/SSS/PhilSys, SG NRIC, cards, IBAN, IP addresses…). Sanitize removes metadata, JavaScript, attachments and hidden data. Flatten. |
+| **Pages** | Organizer with drag-to-reorder and multi-select. Rotate, delete, duplicate, insert blank, insert from file, extract, split (every N pages, ranges, halves), merge, crop, N-up. |
+| **Convert** | OCR on the device: the built-in Windows OCR engine on PC, Google ML Kit on Android. It adds an invisible, searchable text layer. Compress (downsample/re-encode images plus lossless optimisation). Export pages to images or text. Images → PDF. |
+| **Scan** | Windows: the standard scan dialog for **flatbed and document-feeder scanners** (WIA). Android: camera document scanner with edge detection and multi-page capture (ML Kit). |
+| **Google Drive** | Browse, open and save PDFs in a **ChillPDF** folder. Office → PDF and PDF → Word (Google's converter, includes OCR). Signature library sync through a hidden app folder. Request a signature by sharing through Drive. |
+
+See [`docs/FEATURES.md`](docs/FEATURES.md) for the comparison with Acrobat and PDFelement, including what is **not** in v1.
+
+---
+
+## Install
+
+### Windows 10/11
+Run `ChillPDF_1.0.0_x64-setup.exe` from the GitHub Actions or Release artifacts. It installs for the current user, so no admin rights are needed, and registers ChillPDF as a handler for `.pdf` files.
+
+### Android 8.0+
+Install `app-universal-release.apk` or the arm64 APK. You'll need to allow "Install unknown apps" for your browser or file manager. Google Play services are required for the camera scanner, OCR and Drive sign-in.
+
+---
+
+## Google Drive (one-time setup)
+ChillPDF uses **your own** Google Cloud project, so no third party ever gets access to your Drive. Follow [`docs/GOOGLE-SETUP.md`](docs/GOOGLE-SETUP.md); it takes about 10 minutes.
+
+---
+
+## Build from source
+
+Prerequisites: Rust (stable), Node 22, and for Android the SDK + NDK 28 + Java 21.
+
+```bash
+npm ci
+# PDFium binary (chromium/8125) from https://github.com/bblanchon/pdfium-binaries
+#   Windows: src-tauri/resources/pdfium/pdfium.dll
+#   Android: src-tauri/gen/android/app/src/main/jniLibs/<abi>/libpdfium.so
+npx tauri build                                   # Windows installer
+npx tauri android build --apk --target aarch64    # Android APK
+```
+
+Development in a desktop browser against the real engine:
+
+```bash
+npm run build && cargo run -p chillpdf-dev        # http://127.0.0.1:8787
+```
+
+CI (`.github/workflows/build.yml`) builds both platforms on every push. Repository secrets:
+
+| Secret | Purpose |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | `base64 -w0 chillpdf-release.jks`. Keeps APK updates signed with the same key |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore and key password |
+| `CHILLPDF_GOOGLE_CLIENT_ID` / `CHILLPDF_GOOGLE_CLIENT_SECRET` | optional; bakes your Desktop OAuth client into the Windows build |
+
+## Architecture
+
+```
+crates/chillpdf-core   Rust engine: PDFium FFI, text layer, 1:1 object editing, annotations,
+                       forms, pages, true redaction, AES-256, digital signatures, OCR layer
+crates/chillpdf-dev    HTTP bridge to run the same UI in a browser (testing)
+src-tauri              Tauri shell: page-image protocol, dialogs, Drive, Windows OCR/WIA,
+                       Android plugin (Kotlin): SAF, ML Kit scanner/OCR, share, print, TTS, Google auth
+src/                   UI (vanilla JS, one codebase for desktop ribbon + mobile bottom bar)
+```
+
+Licences of bundled components are in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
