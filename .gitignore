@@ -11,3 +11,4 @@ src-tauri/gen/schemas/
 vendor/pdfium/
 src-tauri/resources/pdfium/
 src-tauri/gen/android/app/src/main/jniLibs/
+release/
