@@ -625,6 +625,8 @@ export async function ocr(t) {
       { name: 'pages', label: 'Pages (blank = all)', value: '' },
       { name: 'lang', label: 'Language', type: 'select', value: settings.ocrLang, options: [{ value: 'eng', label: 'English' }, { value: 'fil', label: 'Filipino' }, { value: 'spa', label: 'Spanish' }, { value: 'chi_sim', label: 'Chinese (Simplified)' }, { value: 'jpn', label: 'Japanese' }, { value: 'msa', label: 'Malay' }] },
       { name: 'skip', label: 'Skip pages that already contain text', type: 'check', value: true },
+      { name: 'mode', label: 'Result', type: 'select', value: settings.ocrMode || 'searchable', options: [{ value: 'searchable', label: 'Searchable — keep the scan exactly as it is, add hidden text' }, { value: 'editable', label: 'Editable — replace the scanned words with real text' }] },
+      { name: 'font', label: 'Font for editable text', type: 'select', value: settings.ocrFont || 'Liberation Sans', options: [{ value: 'Liberation Sans', label: 'Sans-serif (Arial-like)' }, { value: 'Liberation Serif', label: 'Serif (Times-like)' }, { value: 'Liberation Mono', label: 'Monospace (Courier-like)' }, { value: 'Montserrat', label: 'Montserrat' }, { value: 'Carlito', label: 'Carlito (Calibri-like)' }] },
     ],
     'Run OCR',
     { intro: bridge.platform === 'android' ? 'Runs on-device with Google ML Kit. Nothing is uploaded.' : bridge.platform === 'windows' ? 'Runs on-device with the Windows OCR engine. Nothing is uploaded.' : 'Runs on this computer. Nothing is uploaded.' },
@@ -632,9 +634,16 @@ export async function ocr(t) {
   if (!r) return;
   settings.ocrLang = r.lang;
   const pages = r.pages ? parseRanges(r.pages, pagesOf(t)) : t.info.pages.map((_, i) => i);
+  settings.ocrMode = r.mode;
+  settings.ocrFont = r.font;
   let words = 0;
   await withBusy('Recognising text…', (b) => t.engineOp(async () => (words = await ocrDoc(t.id, pages, r.lang, r.skip, (m) => b.update(m))), pages));
-  toast(words ? `Recognised ${words} words — text is now searchable and selectable` : 'No new text found (pages may already contain text)', words ? 'ok' : '', 5000);
+  if (r.mode === 'editable') {
+    // a second undo step: Undo once brings the untouched scan (with hidden text) back
+    const res = await withBusy('Turning scanned text into editable text…', () => t.engineOp(() => bridge.call('ocr_editable', { doc: t.id, pages, family: r.font }), pages));
+    return toast(res.lines ? `${res.lines} lines are now real, editable text. Compare with the original before sharing — recognition is never perfect. Undo brings the scan back.` : 'No scanned text found to convert', res.lines ? 'ok' : '', 8000);
+  }
+  toast(words ? `Recognised ${words} words — text is now searchable and selectable. Click any line in Edit mode to change it.` : 'No new text found (pages may already contain text)', words ? 'ok' : '', 5000);
 }
 export async function compress(t) {
   const r = await formBox(
@@ -673,6 +682,63 @@ export async function toText(t) {
   await withBusy('Extracting text…', () => bridge.call('doc_text', { doc: t.id, out: tg.path }));
   await bridge.finishSave(tg);
   toast('Text exported', 'ok');
+}
+/**
+ * Run a conversion on the document as it would be saved: markup, typed text and
+ * signatures that only exist as overlay items are written into a scratch copy first.
+ */
+async function withConvertSource(t, fn) {
+  if (!t.items.length) return fn(t.id);
+  const tmp = await bridge.tempPath('convert-source.pdf');
+  await bridge.call('export', { doc: t.id, out: tmp, mark_saved: false, opts: { items: t.exportItems(), author: settings.author, flatten: false, keep_password: false } });
+  const res = await bridge.call('open', { path: tmp });
+  try {
+    return await fn(res.info.id);
+  } finally {
+    await bridge.call('close', { doc: res.info.id }).catch(() => {});
+  }
+}
+export async function toExcel(t) {
+  const r = await formBox(
+    'Convert to Excel',
+    [
+      { name: 'pages', label: 'Pages (blank = all)', value: '' },
+      { name: 'layout', label: 'Sheets', type: 'select', value: 'pages', options: [{ value: 'pages', label: 'One sheet per page' }, { value: 'single', label: 'Everything on one sheet' }] },
+    ],
+    'Convert',
+    { intro: 'Made on this device — nothing is uploaded. Tables are rebuilt from the way the text lines up in columns; numbers become real numbers you can add up. Scanned pages need OCR first.' },
+  );
+  if (!r) return;
+  const tg = await bridge.saveTarget(`${baseName(t)}.xlsx`, 'xlsx');
+  if (!tg) return;
+  const pages = r.pages ? parseRanges(r.pages, pagesOf(t)) : null;
+  const res = await withBusy('Building the workbook…', () => withConvertSource(t, (doc) => bridge.call('export_xlsx', { doc, pages, out: tg.path, opts: { single_sheet: r.layout === 'single', font: settings.defaultFont, author: settings.author, title: baseName(t) } })));
+  await bridge.finishSave(tg);
+  const bits = [`${res.rows} rows on ${res.sheets} sheet${res.sheets > 1 ? 's' : ''}`, res.tables ? `${res.tables} table${res.tables > 1 ? 's' : ''} recognised` : 'no table layout found — text is listed line by line'];
+  if (res.empty_pages.length) bits.push(`${res.empty_pages.length} page${res.empty_pages.length > 1 ? 's' : ''} had no text (run OCR for scans)`);
+  toast(`Excel file saved: ${bits.join(' · ')}. Check totals against the PDF before relying on them.`, 'ok', 7000);
+}
+export async function toPowerPoint(t) {
+  const r = await formBox(
+    'Convert to PowerPoint',
+    [
+      { name: 'pages', label: 'Pages (blank = all)', value: '' },
+      { name: 'mode', label: 'Slides', type: 'select', value: 'editable', options: [{ value: 'editable', label: 'Editable text over a picture of the graphics' }, { value: 'image', label: 'Exact picture of each page (not editable)' }] },
+      { name: 'dpi', label: 'Picture quality', type: 'select', value: '150', options: [{ value: '110', label: 'Smaller file (110 dpi)' }, { value: '150', label: 'Balanced (150 dpi)' }, { value: '220', label: 'Sharp (220 dpi)' }] },
+    ],
+    'Convert',
+    { intro: 'Made on this device — nothing is uploaded. Each page becomes one slide in the page’s own size.' },
+  );
+  if (!r) return;
+  const tg = await bridge.saveTarget(`${baseName(t)}.pptx`, 'pptx');
+  if (!tg) return;
+  const pages = r.pages ? parseRanges(r.pages, pagesOf(t)) : null;
+  const res = await withBusy('Building the slides…', () => withConvertSource(t, (doc) => bridge.call('export_pptx', { doc, pages, out: tg.path, opts: { editable: r.mode === 'editable', dpi: +r.dpi, author: settings.author, title: baseName(t) } })));
+  await bridge.finishSave(tg);
+  const bits = [`${res.slides} slide${res.slides > 1 ? 's' : ''}`];
+  if (r.mode === 'editable') bits.push(`${res.text_boxes} editable text boxes`);
+  if (res.picture_only.length) bits.push(`${res.picture_only.length} page${res.picture_only.length > 1 ? 's' : ''} had no editable text and stayed pictures`);
+  toast(`PowerPoint file saved: ${bits.join(' · ')}. Fonts not installed on the other computer will be substituted there.`, 'ok', 7000);
 }
 export async function scanInto(t) {
   const imgs = await bridge.scan('auto');

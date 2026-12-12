@@ -249,6 +249,8 @@ const RIBBONS = [
       { k: 'addtext', label: 'Add text', icon: 'text', tool: 'addtext' },
       { k: 'addimage', label: 'Add image', icon: 'image', act: (t) => tools.addImage(t) },
       { k: 'whiteout', label: 'Whiteout', icon: 'whiteout', tool: 'whiteout' },
+      { k: 'paramode', label: 'Paragraphs', icon: 'paragraph', on: () => settings.editParagraphs !== false, act: (t) => toggleParagraphMode(t) },
+      { k: 'replace', label: 'Find & replace', icon: 'replace', act: (t) => openSearch(t, true) },
       '|',
       { k: 'link', label: 'Link', icon: 'link', tool: 'link' },
       { k: 'bookmark', label: 'Bookmark', icon: 'bookmark', act: (t) => structure.addBookmark(t).then(() => showSidebarTab('outline')) },
@@ -348,6 +350,8 @@ const RIBBONS = [
       '|',
       { k: 'toimg', label: 'To images', icon: 'image', act: (t) => tools.toImages(t) },
       { k: 'totext', label: 'To text', icon: 'text', act: (t) => tools.toText(t) },
+      { k: 'toexcel', label: 'To Excel', icon: 'excel', act: (t) => tools.toExcel(t) },
+      { k: 'toppt', label: 'To PowerPoint', icon: 'slides', act: (t) => tools.toPowerPoint(t) },
       { k: 'toword', label: 'To Word (Drive)', icon: 'word', act: (t) => drive.pdfToWord(t) },
       '|',
       { k: 'scan', label: 'Scan pages', icon: 'scanner', act: (t) => tools.scanInto(t) },
@@ -799,6 +803,8 @@ function showHome() {
     ['PDF → Images', 'download', '#65a30d', () => tools.pickThen((t) => tools.toImages(t))],
     ['Office → PDF', 'convert', '#4f46e5', () => drive.officeToPdf()],
     ['PDF → Word', 'word', '#1d4ed8', () => tools.pickThen((t) => drive.pdfToWord(t))],
+    ['PDF → Excel', 'excel', '#15803d', () => tools.pickThen((t) => tools.toExcel(t))],
+    ['PDF → PowerPoint', 'slides', '#c2410c', () => tools.pickThen((t) => tools.toPowerPoint(t))],
     ['Organize pages', 'pages', '#0d9488', () => tools.pickThen((t) => organizer.open(t, app))],
     ['Watermark', 'watermark', '#64748b', () => tools.pickThen((t) => tools.watermark(t))],
     ['Compare PDFs', 'compare', '#be185d', () => tools.pickThen((t) => compare.open(t))],
@@ -893,23 +899,37 @@ root.addEventListener('click', (e) => {
     ]);
 });
 
-function openSearch(t) {
+function toggleParagraphMode(t) {
+  settings.editParagraphs = settings.editParagraphs === false;
+  for (const x of app.tabs) if (x.edit.active) x.edit.setActive(true);
+  refreshChrome();
+  toast(settings.editParagraphs ? 'Paragraph editing: text re-wraps inside its paragraph when you edit' : 'Line editing: each line is edited on its own, nothing else moves', '', 3600);
+  if (t.tool !== 'edit') setTool(t, 'edit');
+}
+
+function openSearch(t, withReplace = false) {
   const host = t.viewer.el.parentElement;
   let bar = $('.searchbar', host);
   if (bar) {
-    $('input', bar).focus();
+    if (withReplace) bar.classList.add('with-replace');
+    $(withReplace && $('.find', bar).value ? '.repl' : '.find', bar).focus();
     return;
   }
-  bar = h(`<div class="searchbar"><input type="search" placeholder="Find in document"><span class="small muted cnt" style="min-width:52px;text-align:center"></span>
-    <button class="iconbtn" data-k="prev">${icon('chevu')}</button><button class="iconbtn" data-k="next">${icon('chevd')}</button>
-    <button class="iconbtn" data-k="opts" title="Options">${icon('settings')}</button><button class="iconbtn" data-k="close">${icon('close')}</button></div>`);
+  bar = h(`<div class="searchbar ${withReplace ? 'with-replace' : ''}"><div class="sb-row"><input type="search" class="find" placeholder="Find in document"><span class="small muted cnt" style="min-width:52px;text-align:center"></span>
+    <button class="iconbtn" data-k="prev" title="Previous">${icon('chevu')}</button><button class="iconbtn" data-k="next" title="Next">${icon('chevd')}</button>
+    <button class="iconbtn" data-k="toggle" title="Find & replace">${icon('replace')}</button>
+    <button class="iconbtn" data-k="opts" title="Options">${icon('settings')}</button><button class="iconbtn" data-k="close" title="Close">${icon('close')}</button></div>
+    <div class="sb-row sb-replace"><input type="text" class="repl" placeholder="Replace with">
+    <button class="btn sm" data-k="rep1">Replace</button><button class="btn sm" data-k="repall">Replace all</button></div></div>`);
   host.appendChild(bar);
-  const inp = $('input', bar);
+  const inp = $('.find', bar);
+  const repl = $('.repl', bar);
   const st = { hits: [], idx: -1, q: '', case: false, word: false };
   const run = async () => {
     const q = inp.value.trim();
     if (!q) {
       st.hits = [];
+      st.q = '';
       t.viewer.setSearch([], -1);
       $('.cnt', bar).textContent = '';
       return;
@@ -921,10 +941,42 @@ function openSearch(t) {
       st.idx = st.hits.findIndex((m) => m.page >= t.viewer.cur);
       if (st.idx < 0) st.idx = 0;
     }
+    if (st.idx >= st.hits.length) st.idx = 0;
     $('.cnt', bar).textContent = st.hits.length ? `${st.idx + 1}/${st.hits.length}` : '0';
     t.viewer.setSearch(st.hits, st.idx);
     if (st.hits[st.idx]) t.viewer.goto(st.hits[st.idx].page, false, st.hits[st.idx].rects[0]?.y);
     t.viewer.setSearch(st.hits, st.idx);
+  };
+  const replace = async (all) => {
+    const q = inp.value.trim();
+    if (!q) return inp.focus();
+    if (q !== st.q || st.dirty) await run();
+    if (!st.hits.length) return toast('Nothing to replace — no matches found');
+    if (t.info.signatures && !(await confirmBox('Document is signed', 'Replacing text changes the content and will invalidate the existing signature(s). Continue?', 'Replace anyway'))) return;
+    const hit = st.hits[st.idx];
+    if (all && st.hits.length > 1 && !(await confirmBox('Replace all?', `Replace ${st.hits.length} occurrences of “${q}” with “${repl.value}” in the whole document? You can undo this with Ctrl+Z.`, 'Replace all'))) return;
+    const args = { doc: t.id, q, with: repl.value, case: st.case, word: st.word };
+    if (!all) Object.assign(args, { page: hit.page, rect: hit.rects[0] });
+    try {
+      const keepIdx = st.idx;
+      const r = await withBusy(all ? 'Replacing…' : 'Replacing…', () => t.engineOp(() => bridge.call('replace_text', args), all ? null : [hit.page]));
+      st.dirty = true;
+      await run();
+      if (!all && st.hits.length) {
+        // stay on the occurrence that followed the one just replaced
+        st.idx = Math.min(keepIdx, st.hits.length - 1);
+        await run();
+      }
+      const bits = [];
+      if (r.replaced) bits.push(`${r.replaced} replaced`);
+      else bits.push('Nothing replaced');
+      if (r.skipped) bits.push(`${r.skipped} could not be replaced (text is split across separate blocks — edit those by hand)`);
+      if (r.substituted) bits.push(`${r.substituted} used a matching font because the embedded font lacks some characters`);
+      if (r.revealed) bits.push(`${r.revealed} in scanned text (now real text)`);
+      toast(bits.join(' · '), r.replaced ? 'ok' : '', r.skipped || r.substituted || r.revealed ? 6500 : 2600);
+    } catch (err) {
+      toastErr(err);
+    }
   };
   let timer;
   inp.oninput = () => {
@@ -938,6 +990,11 @@ function openSearch(t) {
     }
     if (e.key === 'Escape') bar.querySelector('[data-k=close]').click();
   };
+  repl.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') replace(false);
+    if (e.key === 'Escape') bar.querySelector('[data-k=close]').click();
+  };
   bar.onclick = (e) => {
     const k = e.target.closest('[data-k]')?.dataset.k;
     if (k === 'next' && st.hits.length) {
@@ -948,6 +1005,12 @@ function openSearch(t) {
       st.idx = (st.idx - 1 + st.hits.length) % st.hits.length;
       run();
     }
+    if (k === 'toggle') {
+      bar.classList.toggle('with-replace');
+      if (bar.classList.contains('with-replace')) repl.focus();
+    }
+    if (k === 'rep1') replace(false);
+    if (k === 'repall') replace(true);
     if (k === 'opts')
       menu(e.target, [
         { label: `${st.case ? '✓ ' : ''}Match case`, action: () => ((st.case = !st.case), (st.dirty = true), run()) },
@@ -979,6 +1042,10 @@ document.addEventListener('keydown', (e) => {
   if (mod && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     openSearch(t);
+  }
+  if (mod && e.key.toLowerCase() === 'h') {
+    e.preventDefault();
+    openSearch(t, true);
   }
   if (mod && e.key.toLowerCase() === 'p') {
     e.preventDefault();

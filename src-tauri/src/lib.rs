@@ -290,6 +290,29 @@ fn pdf_args(args: &[String]) -> Vec<FileRef> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// HTTP client the engine uses to reach a timestamp server (RFC 3161). Only the hash of the
+/// signature is sent; the document never leaves the device.
+struct TsaHttp;
+
+impl chillpdf_core::sign::HttpPost for TsaHttp {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).user_agent("ChillPDF/1.0").build()?;
+        let r = client.post(url).header("Content-Type", content_type).body(body.to_vec()).send().map_err(|e| {
+            if e.is_timeout() {
+                anyhow::anyhow!("the server did not answer in time")
+            } else if e.is_connect() {
+                anyhow::anyhow!("could not connect (check the address and your internet connection)")
+            } else {
+                anyhow::anyhow!("{e}")
+            }
+        })?;
+        if !r.status().is_success() {
+            anyhow::bail!("the server answered HTTP {}", r.status().as_u16());
+        }
+        Ok(r.bytes()?.to_vec())
+    }
+}
+
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -329,11 +352,16 @@ pub fn run() {
                 #[cfg(windows)]
                 {
                     e.ocr = Some(Box::new(win::WinOcr));
+                    e.signer = Some(Box::new(win::WinCertStore));
                 }
-                let _ = &mut e;
+                e.http = Some(Box::new(TsaHttp));
                 Ok(e)
             })
             .map_err(|e| format!("ChillPDF engine failed to start: {e}"))?;
+            #[cfg(windows)]
+            if let Some(h) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+                win::set_sign_window(h.0 as isize);
+            }
             #[cfg(windows)]
             std::thread::spawn(|| {
                 if let Err(e) = win::register_file_handler() {

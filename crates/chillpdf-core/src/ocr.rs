@@ -28,6 +28,24 @@ impl Engine {
     /// Add OCR words (pixel boxes at `scale` px/pt) as invisible text on `page`.
     pub fn apply_ocr_words(&mut self, doc: u32, page: i32, words: &[OcrWord], scale: f64) -> Result<usize> {
         let path = self.font_path("Liberation Sans", false, false)?;
+        // A fresh recognition replaces the hidden text layer of an earlier one — two layers
+        // would double every search hit and every copied word.
+        if words.iter().any(|w| !w.text.trim().is_empty()) {
+            let pg = self.page(doc, page)?;
+            let b = self.b;
+            let stale: Vec<_> = unsafe {
+                (0..b.FPDFPage_CountObjects(pg))
+                    .map(|i| b.FPDFPage_GetObject(pg, i))
+                    .filter(|&o| !o.is_null() && b.FPDFPageObj_GetType(o) == 1 && b.FPDFTextObj_GetTextRenderMode(o) == crate::ffi::TEXT_RENDER_INVISIBLE)
+                    .collect()
+            };
+            for o in stale {
+                unsafe {
+                    b.FPDFPage_RemoveObject(pg, o);
+                    b.FPDFPageObj_Destroy(o);
+                }
+            }
+        }
         let mut n = 0;
         for w in words {
             let t = w.text.trim();

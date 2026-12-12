@@ -197,3 +197,195 @@ pub fn is_default_pdf_app() -> bool {
         .map(|p| p.eq_ignore_ascii_case(PROG_ID))
         .unwrap_or(false)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Signing with certificates from the Windows certificate store (smart cards, USB tokens and
+// certificates installed for the current user). The private key never leaves Windows or the
+// token: ChillPDF hands over a SHA-256 hash and receives the signature back.
+// ---------------------------------------------------------------------------------------------
+
+use chillpdf_core::sign::{describe_der, DigitalId, ExternalSigner};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows::core::w;
+use windows::Win32::Foundation::{NTE_BAD_KEYSET, NTE_NO_KEY, SCARD_W_CANCELLED_BY_USER};
+use windows::Win32::Security::Cryptography::{
+    CertCloseStore, CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain,
+    CertGetCertificateContextProperty, CertOpenSystemStoreW, CertVerifyTimeValidity, CryptAcquireCertificatePrivateKey, NCryptFreeObject, NCryptSetProperty, NCryptSignHash,
+    BCRYPT_PKCS1_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CONTEXT, CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC, CERT_NCRYPT_KEY_SPEC,
+    CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, HCERTSTORE, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE, NCRYPT_FLAGS, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_WINDOW_HANDLE_PROPERTY,
+};
+
+/// Main window handle, so that the smart-card PIN prompt opens in front of ChillPDF.
+static SIGN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_sign_window(hwnd: isize) {
+    SIGN_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+const OID_RSA: &str = "1.2.840.113549.1.1.1";
+
+pub struct WinCertStore;
+
+struct Store(HCERTSTORE);
+impl Drop for Store {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CertCloseStore(Some(self.0), 0);
+        }
+    }
+}
+
+struct Cert(*const CERT_CONTEXT);
+impl Drop for Cert {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CertFreeCertificateContext(Some(self.0));
+        }
+    }
+}
+
+fn open_my() -> Result<Store> {
+    unsafe { CertOpenSystemStoreW(None, w!("MY")) }.map(Store).map_err(|e| anyhow!("The Windows certificate store could not be opened: {e}"))
+}
+
+unsafe fn der_of(ctx: *const CERT_CONTEXT) -> Vec<u8> {
+    std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize).to_vec()
+}
+
+fn fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A certificate is offered for signing when Windows knows a private key for it, the key is RSA
+/// and the certificate is inside its validity period.
+unsafe fn usable(ctx: *const CERT_CONTEXT) -> bool {
+    let mut len = 0u32;
+    if CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, None, &mut len).is_err() {
+        return false;
+    }
+    let info = (*ctx).pCertInfo;
+    if info.is_null() {
+        return false;
+    }
+    let alg = (*info).SubjectPublicKeyInfo.Algorithm.pszObjId;
+    if alg.is_null() || alg.to_string().map(|s| s != OID_RSA).unwrap_or(true) {
+        return false;
+    }
+    CertVerifyTimeValidity(None, info) == 0
+}
+
+/// Find the certificate with the given SHA-256 fingerprint in the user's personal store.
+fn find(store: &Store, id: &str) -> Result<Cert> {
+    unsafe {
+        let mut prev: *const CERT_CONTEXT = std::ptr::null();
+        loop {
+            let ctx = CertEnumCertificatesInStore(store.0, if prev.is_null() { None } else { Some(prev) });
+            if ctx.is_null() {
+                break;
+            }
+            if fingerprint(&der_of(ctx)) == id {
+                let dup = CertDuplicateCertificateContext(Some(ctx as *const _));
+                let _ = CertFreeCertificateContext(Some(ctx as *const _));
+                return Ok(Cert(dup));
+            }
+            prev = ctx;
+        }
+    }
+    Err(anyhow!("That certificate is no longer in the Windows certificate store. If it is on a smart card or USB token, plug it in and try again."))
+}
+
+impl ExternalSigner for WinCertStore {
+    fn list(&self) -> Result<Vec<DigitalId>> {
+        let store = open_my()?;
+        let mut out = Vec::new();
+        unsafe {
+            let mut prev: *const CERT_CONTEXT = std::ptr::null();
+            loop {
+                let ctx = CertEnumCertificatesInStore(store.0, if prev.is_null() { None } else { Some(prev) });
+                if ctx.is_null() {
+                    break;
+                }
+                if usable(ctx) {
+                    let der = der_of(ctx);
+                    if let Ok(d) = describe_der(&fingerprint(&der), &der) {
+                        out.push(d);
+                    }
+                }
+                prev = ctx;
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    fn chain(&self, id: &str) -> Result<Vec<Vec<u8>>> {
+        let store = open_my()?;
+        let cert = find(&store, id)?;
+        let mut out = vec![unsafe { der_of(cert.0) }];
+        unsafe {
+            // Let Windows collect the issuing certificates (no revocation check; short network wait).
+            let para = CERT_CHAIN_PARA { cbSize: std::mem::size_of::<CERT_CHAIN_PARA>() as u32, dwUrlRetrievalTimeout: 5000, ..Default::default() };
+            let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
+            if CertGetCertificateChain(None, cert.0, None, None, &para, 0, None, &mut chain).is_ok() && !chain.is_null() {
+                if (*chain).cChain > 0 && !(*chain).rgpChain.is_null() {
+                    let simple = *(*chain).rgpChain;
+                    if !simple.is_null() {
+                        for i in 1..(*simple).cElement as usize {
+                            let el = *(*simple).rgpElement.add(i);
+                            if !el.is_null() && !(*el).pCertContext.is_null() {
+                                out.push(der_of((*el).pCertContext));
+                            }
+                        }
+                    }
+                }
+                CertFreeCertificateChain(chain);
+            }
+        }
+        Ok(out)
+    }
+
+    fn sign(&self, id: &str, data: &[u8]) -> Result<Vec<u8>> {
+        let store = open_my()?;
+        let cert = find(&store, id)?;
+        let hash = Sha256::digest(data);
+        unsafe {
+            let mut handle = HCRYPTPROV_OR_NCRYPT_KEY_HANDLE::default();
+            let mut spec = CERT_KEY_SPEC::default();
+            let mut must_free = windows::core::BOOL(0);
+            CryptAcquireCertificatePrivateKey(cert.0, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, None, &mut handle, Some(&mut spec), Some(&mut must_free)).map_err(|e| {
+                if e.code() == NTE_BAD_KEYSET || e.code() == NTE_NO_KEY {
+                    anyhow!("Windows cannot reach the private key of this certificate. If it is on a smart card or USB token, plug it in and try again.")
+                } else {
+                    anyhow!("Windows could not open the private key of this certificate: {e}")
+                }
+            })?;
+            if spec != CERT_NCRYPT_KEY_SPEC {
+                return Err(anyhow!("This certificate uses an older type of key store that ChillPDF cannot sign with."));
+            }
+            let key = NCRYPT_KEY_HANDLE(handle.0);
+            let hwnd = SIGN_HWND.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                let _ = NCryptSetProperty(NCRYPT_HANDLE(handle.0), NCRYPT_WINDOW_HANDLE_PROPERTY, &hwnd.to_ne_bytes(), NCRYPT_FLAGS(0));
+            }
+            let pad = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: BCRYPT_SHA256_ALGORITHM };
+            // One call with a buffer large enough for any RSA key up to 8192 bits, so a
+            // smart card asks for its PIN only once.
+            let mut sig = vec![0u8; 1024];
+            let mut len = 0u32;
+            let r = NCryptSignHash(key, Some(&pad as *const _ as *const core::ffi::c_void), &hash, Some(&mut sig), &mut len, NCRYPT_PAD_PKCS1_FLAG);
+            if must_free.as_bool() {
+                let _ = NCryptFreeObject(NCRYPT_HANDLE(handle.0));
+            }
+            r.map_err(|e| {
+                if e.code() == SCARD_W_CANCELLED_BY_USER {
+                    anyhow!("Signing was cancelled.")
+                } else {
+                    anyhow!("Windows could not sign with this certificate: {e}")
+                }
+            })?;
+            sig.truncate(len as usize);
+            Ok(sig)
+        }
+    }
+}

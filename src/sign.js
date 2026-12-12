@@ -404,19 +404,38 @@ function dragRect(t, hint) {
   });
 }
 
+// Well-known public timestamp servers (RFC 3161). The user can type any other address.
+const TSA_SERVERS = ['http://timestamp.digicert.com', 'http://timestamp.sectigo.com', 'http://timestamp.globalsign.com/tsa/r6advanced1', 'https://freetsa.org/tsr'];
+
 export async function digitalSign(t, preset) {
   let ids = await bridge.call('ids_list');
-  if (!ids.length) {
-    const choice = await modal({ title: 'Digital signature', body: '<div>You need a Digital ID (certificate) to sign digitally.</div>', buttons: [{ label: 'Cancel', value: null }, { label: 'Import .p12/.pfx', value: 'import' }, { label: 'Create one', kind: 'primary', value: 'create' }] });
+  // Certificates Windows knows about: smart cards, USB tokens and installed certificates.
+  const sys = await bridge.call('system_ids').catch(() => ({ available: false, ids: [] }));
+  const canStamp = await bridge.call('can_timestamp').catch(() => false);
+  if (!ids.length && !sys.ids.length) {
+    const hint = sys.available ? '<div class="small muted" style="margin-top:6px">Have a smart card or USB token? Plug it in, wait a few seconds and open this dialog again.</div>' : '';
+    const choice = await modal({ title: 'Digital signature', body: `<div>You need a Digital ID (certificate) to sign digitally.</div>${hint}`, buttons: [{ label: 'Cancel', value: null }, { label: 'Import .p12/.pfx', value: 'import' }, { label: 'Create one', kind: 'primary', value: 'create' }] });
     if (!choice) return;
     const d = choice === 'create' ? await createId() : await importId();
     if (!d) return;
     ids = await bridge.call('ids_list');
   }
+  const label = (d) => `${esc(d.name)}${d.email ? ` <${esc(d.email)}>` : ''} — ${d.self_signed ? 'self-signed' : esc(d.issuer)}`;
+  const idOptions = sys.ids.length
+    ? `${ids.length ? `<optgroup label="ChillPDF Digital IDs">${ids.map((d) => `<option value="p12:${d.id}">${label(d)}</option>`).join('')}</optgroup>` : ''}<optgroup label="Windows certificates and smart cards">${sys.ids.map((d) => `<option value="sys:${d.id}">${label(d)}</option>`).join('')}</optgroup>`
+    : ids.map((d) => `<option value="p12:${d.id}">${label(d)}</option>`).join('');
+  const lastId = settings.signLastId;
+  const stampBlock = canStamp
+    ? `<div class="small" style="font-weight:600">Trusted time</div>
+    <label class="check small"><input type="checkbox" name="stamp" ${settings.tsaOn ? 'checked' : ''}> Add a timestamp from a timestamp server</label>
+    <label class="field ts-url" ${settings.tsaOn ? '' : 'hidden'}><span>Timestamp server address</span><input name="tsa" list="tsa-servers" value="${esc(settings.tsaUrl || TSA_SERVERS[0])}" placeholder="http://…" spellcheck="false"><datalist id="tsa-servers">${TSA_SERVERS.map((u) => `<option value="${u}">`).join('')}</datalist></label>
+    <div class="tiny muted ts-url" ${settings.tsaOn ? '' : 'hidden'}>Proves when you signed, independently of this device's clock. Needs internet. Only a fingerprint (hash) of your signature is sent to the server — never the document.</div>`
+    : '';
   const sigs = signatures().filter((s) => s.kind === 'signature');
   const body = h(`<div class="col">
-    <label class="field"><span>Sign as</span><select name="id">${ids.map((d) => `<option value="${d.id}">${esc(d.name)}${d.email ? ` <${esc(d.email)}>` : ''} — ${d.self_signed ? 'self-signed' : esc(d.issuer)}</option>`).join('')}</select></label>
-    <label class="field"><span>Digital ID password</span><input type="password" name="password"></label>
+    <label class="field"><span>Sign as</span><select name="id">${idOptions}</select></label>
+    <label class="field pw-row"><span>Digital ID password</span><input type="password" name="password"></label>
+    <div class="tiny muted sys-row" hidden>The key stays in Windows or on your smart card / token. Windows asks for the PIN when you sign.</div>
     <label class="field"><span>Reason</span><select name="reason"><option>I approve this document</option><option>I am the author of this document</option><option>I have reviewed this document</option><option>I agree to the terms defined by this document</option><option value="">(none)</option></select></label>
     <div class="row"><label class="field grow"><span>Location</span><input name="location" value="Bacolod City, Philippines"></label><label class="field grow"><span>Contact</span><input name="contact" value=""></label></div>
     <div class="small" style="font-weight:600">Appearance</div>
@@ -426,16 +445,35 @@ export async function digitalSign(t, preset) {
     <label class="check small"><input type="checkbox" name="show_date" checked> Show date</label>
     <label class="check small"><input type="checkbox" name="show_reason"> Show reason</label>
     <label class="field"><span>Certify (author signature)</span><select name="certify"><option value="">No — normal approval signature</option><option value="2">Certify: allow form filling and signing only</option><option value="3">Certify: allow forms, signing and comments</option><option value="1">Certify: no changes allowed</option></select></label>
+    ${stampBlock}
     <div class="note">The document is saved as a new file and sealed. Any later change to the signed content will show as <b>modified</b> in Acrobat, PDFelement and ChillPDF.</div></div>`);
+  const idSel = $('[name=id]', body);
+  if (lastId && [...idSel.options].some((o) => o.value === lastId)) idSel.value = lastId;
+  const syncSource = () => {
+    const system = idSel.value.startsWith('sys:');
+    $('.pw-row', body).hidden = system;
+    $('.sys-row', body).hidden = !system;
+  };
+  idSel.onchange = syncSource;
+  syncSource();
+  const stampBox = $('[name=stamp]', body);
+  if (stampBox) stampBox.onchange = () => $$('.ts-url', body).forEach((e) => (e.hidden = !stampBox.checked));
   const r = await modal({ title: 'Sign with Digital ID', body, wide: true, buttons: [{ label: 'Cancel', value: null }, { label: 'Continue', kind: 'primary', action: () => Object.fromEntries($$('[name]', body).map((i) => [i.name, i.type === 'checkbox' ? i.checked : i.value])) }] });
   if (!r) return;
-  if (!r.password) return toast('Enter your Digital ID password', 'err');
+  const system = r.id.startsWith('sys:');
+  const signId = r.id.slice(4);
+  if (!system && !r.password) return toast('Enter your Digital ID password', 'err');
+  let tsa = null;
+  if (r.stamp) {
+    tsa = (r.tsa || '').trim();
+    if (!/^https?:\/\/[^\s/]+/i.test(tsa)) return toast('Enter the timestamp server address, starting with http:// or https://', 'err', 5000);
+  }
   let place = preset || null;
   if (r.visible && !place) {
     place = await dragRect(t, 'Drag a box where the signature should appear (Esc to cancel)');
     if (!place) return;
   }
-  const opts = { reason: r.reason || null, location: r.location || null, contact: r.contact || null, show_name: r.show_name, show_date: r.show_date, show_reason: r.show_reason, certify: r.certify ? Number(r.certify) : null };
+  const opts = { reason: r.reason || null, location: r.location || null, contact: r.contact || null, show_name: r.show_name, show_date: r.show_date, show_reason: r.show_reason, certify: r.certify ? Number(r.certify) : null, tsa };
   if (place) {
     opts.page = place.page;
     opts.rect = place.rect;
@@ -443,8 +481,14 @@ export async function digitalSign(t, preset) {
   }
   const tg = await bridge.saveTarget(`${t.name.replace(/\.pdf$/i, '')} (signed).pdf`);
   if (!tg) return;
-  const ok = await app.exportTo(t, tg, { sign: { id: r.id, password: r.password, opts }, markSaved: false });
+  const ok = await app.exportTo(t, tg, { sign: system ? { id: signId, source: 'system', opts } : { id: signId, password: r.password, opts }, markSaved: false });
   if (!ok) return;
+  // Remember what worked for next time.
+  settings.signLastId = r.id;
+  if (canStamp) {
+    settings.tsaOn = !!r.stamp;
+    if (tsa) settings.tsaUrl = tsa;
+  }
   if (tg.finalize !== 'download' && (await confirmBox('Signed', 'The signed document was saved. Open it now to view and verify the signature?', 'Open signed file'))) {
     const nt = await app.openPath(tg.final_path || tg.path, tg.name);
     if (nt) setTimeout(() => verifyPanel(nt), 500);
@@ -458,6 +502,15 @@ function statusOf(s) {
   if (!s.covers_whole_file) return { cls: 'warn', text: 'Valid, with later changes', detail: 'The signed revision is intact; changes (e.g. additional signatures or comments) were added afterwards.' };
   if (!s.trusted) return { cls: 'warn', text: 'Valid, identity unknown', detail: s.self_signed ? 'Self-signed certificate. Trust it only if you know it belongs to the signer.' : 'The certificate is not in your trusted list.' };
   return { cls: 'ok', text: 'Valid & trusted', detail: 'Unchanged since signing and signed by a trusted identity.' };
+}
+
+// Row describing the RFC 3161 timestamp of a signature, if it has one.
+function stampRow(s) {
+  if (!s.timestamp && !s.timestamp_note) return '';
+  const when = s.timestamp ? new Date(s.timestamp).toLocaleString() : '—';
+  const by = s.timestamp_by ? ` by ${esc(s.timestamp_by)}` : '';
+  const state = s.timestamp_ok ? '<span class="badge ok">Verified</span>' : `<span class="badge warn">Not confirmed</span>${s.timestamp_note ? `<div class="muted">${esc(s.timestamp_note)}</div>` : ''}`;
+  return `<tr><td>Timestamp</td><td>${esc(when)}${by} ${state}</td></tr>`;
 }
 
 export async function renderSignatureList(t, body) {
@@ -479,7 +532,7 @@ export async function renderSignatureList(t, body) {
     body.appendChild(
       h(`<div class="list-item" style="cursor:default"><div class="row"><b class="grow ellipsis">${esc(s.signer || s.field)}</b><span class="badge ${st.cls}">${st.text}</span></div>
       <div class="tiny muted" style="margin-top:6px">${esc(st.detail)}</div>
-      <table class="kv tiny" style="margin-top:6px"><tr><td>Signed</td><td>${esc(formatPdfDate(s.signed_at))}</td></tr>${s.reason ? `<tr><td>Reason</td><td>${esc(s.reason)}</td></tr>` : ''}${s.location ? `<tr><td>Location</td><td>${esc(s.location)}</td></tr>` : ''}<tr><td>Issuer</td><td>${esc(s.issuer || '—')}</td></tr><tr><td>Certificate</td><td>${s.cert_valid_now ? 'Within validity period' : 'Expired / not yet valid'}</td></tr><tr><td>Format</td><td>${esc(s.sub_filter)}</td></tr></table></div>`),
+      <table class="kv tiny" style="margin-top:6px"><tr><td>Signed</td><td>${esc(formatPdfDate(s.signed_at))}${s.timestamp ? '' : ' <span class="muted">(signer’s device clock)</span>'}</td></tr>${stampRow(s)}${s.reason ? `<tr><td>Reason</td><td>${esc(s.reason)}</td></tr>` : ''}${s.location ? `<tr><td>Location</td><td>${esc(s.location)}</td></tr>` : ''}<tr><td>Issuer</td><td>${esc(s.issuer || '—')}</td></tr><tr><td>Certificate</td><td>${s.cert_valid_now ? 'Within validity period' : 'Expired / not yet valid'}</td></tr><tr><td>Format</td><td>${esc(s.sub_filter)}</td></tr></table></div>`),
     );
   }
 }

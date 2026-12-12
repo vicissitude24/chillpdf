@@ -79,6 +79,10 @@ pub struct Engine {
     pub font_index: Option<crate::fonts::FontIndex>,
     /// Platform OCR engine (set by the app shell; Tesseract CLI fallback otherwise)
     pub ocr: Option<Box<dyn crate::ocr::OcrEngine>>,
+    /// Keys held by the operating system (Windows certificate store, smart cards)
+    pub signer: Option<Box<dyn crate::sign::ExternalSigner>>,
+    /// HTTP client of the app shell (RFC 3161 timestamp requests)
+    pub http: Option<Box<dyn crate::sign::HttpPost>>,
 }
 
 const MAX_UNDO_BYTES: usize = 400 * 1024 * 1024;
@@ -92,7 +96,7 @@ impl Engine {
         let b: &'static Bindings = Box::leak(bindings);
         unsafe { b.FPDF_InitLibrary() };
         let _ = std::fs::create_dir_all(&data_dir);
-        Ok(Engine { b, docs: HashMap::new(), next_id: 1, resources_dir, data_dir, font_index: None, ocr: None })
+        Ok(Engine { b, docs: HashMap::new(), next_id: 1, resources_dir, data_dir, font_index: None, ocr: None, signer: None, http: None })
     }
 
     pub fn doc(&mut self, id: u32) -> Result<&mut Doc> {

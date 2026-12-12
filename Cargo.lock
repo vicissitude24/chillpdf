@@ -720,6 +720,7 @@ dependencies = [
  "chrono",
  "cms",
  "der",
+ "flate2",
  "image",
  "lopdf",
  "p12-keystore",

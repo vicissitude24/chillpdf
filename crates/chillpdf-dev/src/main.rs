@@ -119,7 +119,16 @@ async fn main() -> anyhow::Result<()> {
     let data = std::env::var("CHILLPDF_DATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("chillpdf-dev-data"));
     let tmp = std::env::temp_dir().join("chillpdf-dev-files");
     std::fs::create_dir_all(&tmp)?;
-    let w = Worker::start(move || chillpdf_core::Engine::new(&lib, res, data))?;
+    let w = Worker::start(move || {
+        let mut e = chillpdf_core::Engine::new(&lib, res, data)?;
+        e.http = Some(Box::new(PlainHttp));
+        // Test stand-in for an operating-system key store: a folder with cert.pem + key.pem,
+        // signed with the openssl command line (the key is never read by ChillPDF).
+        if let Ok(dir) = std::env::var("CHILLPDF_DEV_KEYSTORE") {
+            e.signer = Some(Box::new(OpensslStore(PathBuf::from(dir))));
+        }
+        Ok(e)
+    })?;
     let dist = root.join("dist");
     let app = Router::new()
         .route("/api/call", post(call))
@@ -135,4 +144,61 @@ async fn main() -> anyhow::Result<()> {
     println!("ChillPDF dev bridge on http://127.0.0.1:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Minimal HTTP/1.1 POST over plain TCP (http:// only) — enough to reach a timestamp
+/// server while developing. The real apps use their TLS-capable HTTP client.
+struct PlainHttp;
+
+impl chillpdf_core::sign::HttpPost for PlainHttp {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+        use std::io::{Read, Write};
+        let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("the dev bridge only speaks plain http://"))?;
+        let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".to_string()));
+        let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+        let mut s = std::net::TcpStream::connect(&addr)?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
+        write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+        s.write_all(body)?;
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp)?;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow::anyhow!("malformed HTTP response"))?;
+        let head = String::from_utf8_lossy(&resp[..split]).into_owned();
+        let status = head.split_whitespace().nth(1).unwrap_or("");
+        if status != "200" {
+            anyhow::bail!("HTTP {status}");
+        }
+        Ok(resp[split + 4..].to_vec())
+    }
+}
+
+struct OpensslStore(PathBuf);
+
+impl chillpdf_core::sign::ExternalSigner for OpensslStore {
+    fn list(&self) -> anyhow::Result<Vec<chillpdf_core::sign::DigitalId>> {
+        let der = self.chain("dev")?;
+        Ok(vec![chillpdf_core::sign::describe_der("dev", &der[0])?])
+    }
+    fn chain(&self, _id: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+        let out = std::process::Command::new("openssl").args(["x509", "-outform", "DER", "-in"]).arg(self.0.join("cert.pem")).output()?;
+        if !out.status.success() {
+            anyhow::bail!("openssl could not read cert.pem");
+        }
+        Ok(vec![out.stdout])
+    }
+    fn sign(&self, _id: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(self.0.join("key.pem"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(data)?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            anyhow::bail!("openssl could not sign");
+        }
+        Ok(out.stdout)
+    }
 }

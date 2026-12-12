@@ -85,6 +85,21 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
         "objects" => json!(e.list_objects(doc()?, page()?)?),
         "text_lines" => json!(e.text_lines(doc()?, page()?)?),
         "edit_text" => json!(e.edit_text_line(doc()?, page()?, &arg::<Vec<i32>>(a, "ids")?, &arg::<String>(a, "text")?, &opt(a, "style").unwrap_or_default())?),
+        "paragraphs" => json!(e.text_paragraphs(doc()?, page()?)?),
+        "edit_paragraph" => json!(e.edit_paragraph(doc()?, page()?, &arg::<Vec<Vec<i32>>>(a, "lines")?, &arg::<String>(a, "text")?, &opt(a, "style").unwrap_or_default())?),
+        "replace_text" => {
+            let only = match (opt::<i32>(a, "page"), opt::<crate::ffi::VRect>(a, "rect")) {
+                (Some(p), Some(r)) => Some((p, r)),
+                _ => None,
+            };
+            json!(e.replace_text(doc()?, &arg::<String>(a, "q")?, &arg::<String>(a, "with")?, opt(a, "case").unwrap_or(false), opt(a, "word").unwrap_or(false), only)?)
+        }
+        "ocr_editable" => {
+            let d = doc()?;
+            let n = e.page_count(d)?;
+            let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
+            json!({ "lines": e.ocr_make_editable(d, &pages, opt(a, "family"))? })
+        }
         "add_text" => {
             e.add_text(
                 doc()?,
@@ -247,12 +262,26 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             }
             if let Some(sign) = a.get("sign").filter(|v| !v.is_null()) {
                 let id: String = arg(sign, "id")?;
-                let pw: String = arg(sign, "password")?;
                 let mut so: crate::sign::SignOpts = opt(sign, "opts").unwrap_or_default();
                 if let Some(p) = so.page {
                     so.matrix = Some(e.page_info(doc()?, p)?.m);
                 }
-                bytes = crate::sign::sign(&e.data_dir, &bytes, &id, &pw, &so)?;
+                let http = e.http.take();
+                let signed = if opt::<String>(sign, "source").as_deref() == Some("system") {
+                    match e.signer.take() {
+                        Some(ext) => {
+                            let r = crate::sign::sign_external(ext.as_ref(), &bytes, &id, &so, http.as_deref());
+                            e.signer = Some(ext);
+                            r
+                        }
+                        None => Err(anyhow!("Certificates from the system store are only available on Windows")),
+                    }
+                } else {
+                    let pw: String = arg(sign, "password")?;
+                    crate::sign::sign(&e.data_dir, &bytes, &id, &pw, &so, http.as_deref())
+                };
+                e.http = http;
+                bytes = signed?;
             }
             let out: String = arg(a, "out")?;
             let res = write_out(&out, &bytes)?;
@@ -277,6 +306,12 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
         }
         // ---------- digital IDs
         "ids_list" => json!(crate::sign::list_ids(&e.data_dir)),
+        // certificates with a private key in the operating system's store (Windows)
+        "system_ids" => match &e.signer {
+            Some(ext) => json!({ "available": true, "ids": ext.list()? }),
+            None => json!({ "available": false, "ids": [] }),
+        },
+        "can_timestamp" => json!(e.http.is_some()),
         "id_create" => json!(crate::sign::create_id(
             &e.data_dir,
             &arg::<String>(a, "name")?,
@@ -316,6 +351,22 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             r["width"] = json!(img.w);
             r["height"] = json!(img.h);
             r
+        }
+        "export_xlsx" => {
+            let d = doc()?;
+            let n = e.page_count(d)?;
+            let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
+            json!(crate::office::export_xlsx(e, d, &pages, &arg::<String>(a, "out")?, &opt(a, "opts").unwrap_or_default())?)
+        }
+        "export_pptx" => {
+            let d = doc()?;
+            let n = e.page_count(d)?;
+            let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
+            let opts: crate::office::PptxOpts = match opt(a, "opts") {
+                Some(o) => o,
+                None => serde_json::from_value(json!({}))?,
+            };
+            json!(crate::office::export_pptx(e, d, &pages, &arg::<String>(a, "out")?, &opts)?)
         }
         "export_images" => {
             let d = doc()?;

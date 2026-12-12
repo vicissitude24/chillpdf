@@ -41,7 +41,31 @@ const OID_EMAIL_PROTECTION: der::oid::ObjectIdentifier = der::oid::ObjectIdentif
 const OID_ADOBE_AUTHENTIC_DOCS: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113583.1.1.5");
 const OID_MS_DOC_SIGNING: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.3.12");
 
+const OID_SIGNED_DATA: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+const OID_TIMESTAMP_TOKEN: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
+const OID_TST_INFO: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
+const OID_SHA256_RSA: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+
+/// Room reserved for the CMS signature (a timestamp token with its TSA chain needs more).
 const SIG_PLACEHOLDER_BYTES: usize = 24 * 1024;
+const SIG_PLACEHOLDER_BYTES_TS: usize = 40 * 1024;
+
+/// A signing key that lives outside ChillPDF: the Windows certificate store, a smart
+/// card or a USB token. The private key never leaves its store — ChillPDF hands over the
+/// bytes to sign and gets the signature back.
+pub trait ExternalSigner {
+    /// Certificates that have a private key and can sign.
+    fn list(&self) -> Result<Vec<DigitalId>>;
+    /// DER certificates for `id`, signer first, then its issuers.
+    fn chain(&self, id: &str) -> Result<Vec<Vec<u8>>>;
+    /// RSASSA-PKCS1-v1_5 signature with SHA-256 over `data`.
+    fn sign(&self, id: &str, data: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// HTTP POST, supplied by the app shell (used for RFC 3161 timestamp requests).
+pub trait HttpPost {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>>;
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DigitalId {
@@ -79,6 +103,9 @@ pub struct SignOpts {
     pub show_reason: bool,
     /// certify (author signature) and lock: 1 no changes, 2 form fill + sign, 3 + comments
     pub certify: Option<u8>,
+    /// RFC 3161 timestamp authority URL; the signature then carries a trusted time
+    #[serde(default)]
+    pub tsa: Option<String>,
 }
 fn yes() -> bool {
     true
@@ -106,6 +133,14 @@ pub struct SigReport {
     pub fingerprint: String,
     pub error: Option<String>,
     pub revision_length: usize,
+    /// time asserted by a timestamp authority (RFC 3161), ISO 8601 UTC
+    pub timestamp: Option<String>,
+    /// name of the timestamp authority
+    pub timestamp_by: String,
+    /// the timestamp belongs to this signature and the authority's own signature verifies
+    pub timestamp_ok: bool,
+    /// why the timestamp could not be confirmed
+    pub timestamp_note: Option<String>,
 }
 
 fn ids_dir(data_dir: &Path) -> PathBuf {
@@ -176,6 +211,11 @@ fn describe(id: &str, cert: &Certificate) -> DigitalId {
         self_signed: subj == iss,
         fingerprint: hex(&Sha256::digest(&der)),
     }
+}
+
+/// Describe a DER certificate from an outside key store.
+pub fn describe_der(id: &str, der: &[u8]) -> Result<DigitalId> {
+    Ok(describe(id, &Certificate::from_der(der).context("The certificate could not be read")?))
 }
 
 fn escape_dn(v: &str) -> String {
@@ -373,9 +413,35 @@ fn pdf_text(s: &str) -> Object {
 }
 
 /// Sign `bytes` with Digital ID `id`. Returns the signed PDF.
-pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &SignOpts) -> Result<Vec<u8>> {
+/// Sign with a Digital ID kept by ChillPDF (a password-protected .p12 in the app data folder).
+pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &SignOpts, http: Option<&dyn HttpPost>) -> Result<Vec<u8>> {
     let (key_der, chain) = open_p12(&export_id(data_dir, id)?, password)?;
     let key = RsaPrivateKey::from_pkcs8_der(&key_der).map_err(|_| anyhow!("Only RSA Digital IDs are supported for signing"))?;
+    let signer = SigningKey::<Sha256>::new(key);
+    let raw = |msg: &[u8]| -> Result<Vec<u8>> {
+        use signature::{SignatureEncoding, Signer};
+        Ok(signer.try_sign(msg).map_err(|e| anyhow!("Signing failed: {e}"))?.to_vec())
+    };
+    sign_with(bytes, &chain, &raw, opts, http)
+}
+
+/// Sign with a key held by the operating system (Windows certificate store / smart card).
+pub fn sign_external(ext: &dyn ExternalSigner, bytes: &[u8], id: &str, opts: &SignOpts, http: Option<&dyn HttpPost>) -> Result<Vec<u8>> {
+    let chain: Vec<Certificate> = ext.chain(id)?.iter().map(|d| Certificate::from_der(d)).collect::<std::result::Result<_, _>>().context("The certificate could not be read")?;
+    if chain.is_empty() {
+        bail!("Certificate not found");
+    }
+    let raw = |msg: &[u8]| ext.sign(id, msg);
+    sign_with(bytes, &chain, &raw, opts, http)
+}
+
+/// The PDF side of signing; `raw` produces the RSA PKCS#1 v1.5 / SHA-256 signature.
+pub fn sign_with(bytes: &[u8], chain: &[Certificate], raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, opts: &SignOpts, http: Option<&dyn HttpPost>) -> Result<Vec<u8>> {
+    let tsa = opts.tsa.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    if tsa.is_some() && http.is_none() {
+        bail!("Timestamping is not available in this build");
+    }
+    let placeholder = if tsa.is_some() { SIG_PLACEHOLDER_BYTES_TS } else { SIG_PLACEHOLDER_BYTES };
     let leaf = chain[0].clone();
     let signer_name = cn_of(&leaf.tbs_certificate.subject);
 
@@ -400,7 +466,7 @@ pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &Sign
         "Filter" => "Adobe.PPKLite",
         "SubFilter" => "adbe.pkcs7.detached",
         "ByteRange" => Object::Array(vec![Object::Integer(0), Object::Integer(9_999_999_999), Object::Integer(9_999_999_999), Object::Integer(9_999_999_999)]),
-        "Contents" => Object::String(vec![0u8; SIG_PLACEHOLDER_BYTES], StringFormat::Hexadecimal),
+        "Contents" => Object::String(vec![0u8; placeholder], StringFormat::Hexadecimal),
         "M" => Object::string_literal(mdate.clone()),
         "Name" => pdf_text(&signer_name),
         "Prop_Build" => dictionary! { "App" => dictionary! { "Name" => "ChillPDF" } },
@@ -541,7 +607,7 @@ pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &Sign
         }
     }
 
-    let mut out = Vec::with_capacity(bytes.len() + SIG_PLACEHOLDER_BYTES * 2 + 8192);
+    let mut out = Vec::with_capacity(bytes.len() + placeholder * 2 + 8192);
     inc.save_to(&mut out)?;
 
     // --- locate placeholders (in the appended section)
@@ -549,11 +615,11 @@ pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &Sign
     let br_pat = b"/ByteRange [0 9999999999 9999999999 9999999999]";
     let br_pos = find_from(&out, br_pat, tail_start).or_else(|| find_from(&out, b"/ByteRange[0 9999999999 9999999999 9999999999]", tail_start)).ok_or_else(|| anyhow!("Signature placeholder not found"))?;
     let br_len = if out[br_pos..].starts_with(br_pat) { br_pat.len() } else { br_pat.len() - 1 };
-    let zeros = vec![b'0'; SIG_PLACEHOLDER_BYTES * 2];
+    let zeros = vec![b'0'; placeholder * 2];
     let mut needle = vec![b'<'];
     needle.extend_from_slice(&zeros[..64]);
     let c_start = find_from(&out, &needle, tail_start).ok_or_else(|| anyhow!("Signature contents placeholder not found"))?;
-    let c_end = c_start + 1 + SIG_PLACEHOLDER_BYTES * 2 + 1; // after '>'
+    let c_end = c_start + 1 + placeholder * 2 + 1; // after '>'
     if out.get(c_end - 1) != Some(&b'>') {
         bail!("Unexpected signature placeholder layout");
     }
@@ -570,9 +636,12 @@ pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &Sign
     h.update(&out[..c_start]);
     h.update(&out[c_end..]);
     let digest = h.finalize().to_vec();
-    let cms_der = build_cms(&key, &chain, &digest)?;
-    if cms_der.len() > SIG_PLACEHOLDER_BYTES {
-        bail!("Signature too large for placeholder");
+    let mut cms_der = build_cms(raw, chain, &digest)?;
+    if let (Some(url), Some(http)) = (tsa, http) {
+        cms_der = add_timestamp(&cms_der, http, url)?;
+    }
+    if cms_der.len() > placeholder {
+        bail!("The signature (with its certificates{}) is larger than the space reserved for it", if tsa.is_some() { " and timestamp" } else { "" });
     }
     let hexsig: String = cms_der.iter().map(|b| format!("{:02x}", b)).collect();
     out[c_start + 1..c_start + 1 + hexsig.len()].copy_from_slice(hexsig.as_bytes());
@@ -586,9 +655,41 @@ fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
 }
 
-fn build_cms(key: &RsaPrivateKey, chain: &[Certificate], digest: &[u8]) -> Result<Vec<u8>> {
+/// Adapter that lets the CMS builder sign through any RSA key holder.
+struct CmsSigner<'a> {
+    vk: VerifyingKey<Sha256>,
+    raw: &'a dyn Fn(&[u8]) -> Result<Vec<u8>>,
+    failure: std::cell::RefCell<Option<anyhow::Error>>,
+}
+
+impl signature::Keypair for CmsSigner<'_> {
+    type VerifyingKey = VerifyingKey<Sha256>;
+    fn verifying_key(&self) -> Self::VerifyingKey {
+        self.vk.clone()
+    }
+}
+
+impl spki::DynSignatureAlgorithmIdentifier for CmsSigner<'_> {
+    fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
+        Ok(AlgorithmIdentifierOwned { oid: OID_SHA256_RSA, parameters: Some(der::Any::from(der::asn1::AnyRef::NULL)) })
+    }
+}
+
+impl signature::Signer<rsa::pkcs1v15::Signature> for CmsSigner<'_> {
+    fn try_sign(&self, msg: &[u8]) -> std::result::Result<rsa::pkcs1v15::Signature, signature::Error> {
+        let bytes = (self.raw)(msg).map_err(|e| {
+            *self.failure.borrow_mut() = Some(e);
+            signature::Error::new()
+        })?;
+        rsa::pkcs1v15::Signature::try_from(bytes.as_slice())
+    }
+}
+
+fn build_cms(raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, chain: &[Certificate], digest: &[u8]) -> Result<Vec<u8>> {
     let leaf = &chain[0];
-    let signer = SigningKey::<Sha256>::new(key.clone());
+    let spki_der = leaf.tbs_certificate.subject_public_key_info.to_der()?;
+    let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der).map_err(|_| anyhow!("Only RSA certificates can sign in ChillPDF for now (this one uses another key type)"))?;
+    let signer = CmsSigner { vk: VerifyingKey::<Sha256>::new(pk.clone()), raw, failure: Default::default() };
     let eci = EncapsulatedContentInfo { econtent_type: OID_DATA, econtent: None };
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: leaf.tbs_certificate.issuer.clone(),
@@ -607,9 +708,210 @@ fn build_cms(key: &RsaPrivateKey, chain: &[Certificate], digest: &[u8]) -> Resul
     for c in chain {
         sdb.add_certificate(CertificateChoices::Certificate(c.clone())).map_err(cmse)?;
     }
-    sdb.add_signer_info::<_, rsa::pkcs1v15::Signature>(sib).map_err(cmse)?;
+    if let Err(e) = sdb.add_signer_info::<_, rsa::pkcs1v15::Signature>(sib) {
+        // the key holder's own message (wrong PIN, card removed, cancelled) beats "CMS error"
+        return Err(signer.failure.borrow_mut().take().unwrap_or_else(|| cmse(e)));
+    }
     let ci = sdb.build().map_err(cmse)?;
-    Ok(ci.to_der()?)
+    let der = ci.to_der()?;
+    // A key store can return a signature made with a different key than the certificate
+    // shown (stale mapping, wrong card): never write a signature that does not verify.
+    let sd: SignedData = ci.content.decode_as()?;
+    let si = sd.signer_infos.0.iter().next().ok_or_else(|| anyhow!("No signer"))?;
+    let attrs = si.signed_attrs.as_ref().ok_or_else(|| anyhow!("No signed attributes"))?.to_der()?;
+    let sig = rsa::pkcs1v15::Signature::try_from(si.signature.as_bytes())?;
+    if VerifyingKey::<Sha256>::new(pk).verify(&attrs, &sig).is_err() {
+        bail!("The key did not produce a valid signature for this certificate — nothing was signed");
+    }
+    Ok(der)
+}
+
+// ------------------------------------------------------------------ RFC 3161 timestamps
+
+/// One DER element: (tag, contents, bytes after it).
+fn tlv(b: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if b.len() < 2 {
+        bail!("Truncated DER");
+    }
+    let (len, hdr) = match b[1] {
+        n if n < 0x80 => (n as usize, 2),
+        n => {
+            let k = (n & 0x7f) as usize;
+            if k == 0 || k > 4 || b.len() < 2 + k {
+                bail!("Unsupported DER length");
+            }
+            (b[2..2 + k].iter().fold(0usize, |a, x| (a << 8) | *x as usize), 2 + k)
+        }
+    };
+    if b.len() < hdr + len {
+        bail!("Truncated DER");
+    }
+    Ok((b[0], &b[hdr..hdr + len], &b[hdr + len..]))
+}
+
+fn der_tlv(tag: u8, inner: &[u8]) -> Vec<u8> {
+    let mut v = der_seq(inner);
+    v[0] = tag;
+    v
+}
+
+struct TstInfo {
+    hash_oid: String,
+    imprint: Vec<u8>,
+    gen_time: String,
+    nonce: Option<Vec<u8>>,
+}
+
+/// Fields of a TSTInfo (RFC 3161 §2.4.2) needed to check and show a timestamp.
+fn parse_tst_info(b: &[u8]) -> Result<TstInfo> {
+    let (t, body, _) = tlv(b)?;
+    if t != 0x30 {
+        bail!("Malformed timestamp");
+    }
+    let (_, _, rest) = tlv(body)?; // version
+    let (_, _, rest) = tlv(rest)?; // policy
+    let (_, mi, rest) = tlv(rest)?; // messageImprint
+    let (_, alg, hashed) = tlv(mi)?;
+    let (_, oid, _) = tlv(alg)?;
+    let hash_oid = der::oid::ObjectIdentifier::from_bytes(oid).map(|o| o.to_string()).unwrap_or_default();
+    let (_, imprint, _) = tlv(hashed)?;
+    let (_, _, rest) = tlv(rest)?; // serialNumber
+    let (gt_tag, gt, mut rest) = tlv(rest)?; // genTime
+    if gt_tag != 0x18 {
+        bail!("Malformed timestamp time");
+    }
+    let g = String::from_utf8_lossy(gt).into_owned();
+    let gen_time = if g.len() >= 14 { format!("{}-{}-{}T{}:{}:{}Z", &g[0..4], &g[4..6], &g[6..8], &g[8..10], &g[10..12], &g[12..14]) } else { g };
+    let mut nonce = None;
+    while !rest.is_empty() {
+        let (tag, val, r) = tlv(rest)?;
+        if tag == 0x02 {
+            nonce = Some(val.to_vec());
+        }
+        rest = r;
+    }
+    Ok(TstInfo { hash_oid, imprint: imprint.to_vec(), gen_time, nonce })
+}
+
+fn hash_by_oid(oid: &str, data: &[u8]) -> Option<Vec<u8>> {
+    match oid {
+        "2.16.840.1.101.3.4.2.1" => Some(Sha256::digest(data).to_vec()),
+        "2.16.840.1.101.3.4.2.2" => Some(sha2::Sha384::digest(data).to_vec()),
+        "2.16.840.1.101.3.4.2.3" => Some(sha2::Sha512::digest(data).to_vec()),
+        _ => None,
+    }
+}
+
+/// Ask a timestamp authority to countersign the signature value and store its token as
+/// the signature-time-stamp unsigned attribute. Only a hash of the signature is sent.
+fn add_timestamp(cms_der: &[u8], http: &dyn HttpPost, url: &str) -> Result<Vec<u8>> {
+    let ci = ContentInfo::from_der(cms_der)?;
+    let sd: SignedData = ci.content.decode_as()?;
+    let mut infos: Vec<cms::signed_data::SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let si = infos.first_mut().ok_or_else(|| anyhow!("No signer"))?;
+    let imprint = Sha256::digest(si.signature.as_bytes());
+    let mut nonce = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    nonce[0] = (nonce[0] & 0x7f) | 0x40; // positive, full length
+
+    // TimeStampReq { version 1, messageImprint { sha256, hash }, nonce, certReq TRUE }
+    let alg = der_seq(&[&der_tlv(0x06, OID_SHA256.as_bytes())[..], &[0x05, 0x00]].concat());
+    let mi = der_seq(&[alg, der_tlv(0x04, &imprint)].concat());
+    let req = der_seq(&[vec![0x02, 0x01, 0x01], mi, der_tlv(0x02, &nonce), vec![0x01, 0x01, 0xff]].concat());
+
+    let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).to_string();
+    let resp = http.post(url, "application/timestamp-query", &req).map_err(|e| anyhow!("No timestamp from {host}: {e}. Check the connection and the server address, or sign without a timestamp."))?;
+
+    // TimeStampResp { status PKIStatusInfo, timeStampToken ContentInfo OPTIONAL }
+    let bad = || anyhow!("{host} did not answer with a timestamp (is the address an RFC 3161 timestamp server?)");
+    let (t, body, _) = tlv(&resp).map_err(|_| bad())?;
+    if t != 0x30 {
+        return Err(bad());
+    }
+    let (_, status, token) = tlv(body).map_err(|_| bad())?;
+    let (st_tag, st, _) = tlv(status).map_err(|_| bad())?;
+    if st_tag != 0x02 || st.len() != 1 || st[0] > 1 {
+        bail!("{host} refused the timestamp request (status {})", st.first().copied().unwrap_or(255));
+    }
+    let (_, _, after) = tlv(token).map_err(|_| bad())?;
+    let token = &token[..token.len() - after.len()];
+
+    // The token must be about *this* signature and answer *this* request.
+    let tci = ContentInfo::from_der(token).map_err(|_| bad())?;
+    if tci.content_type != OID_SIGNED_DATA {
+        return Err(bad());
+    }
+    let tsd: SignedData = tci.content.decode_as().map_err(|_| bad())?;
+    let econtent = tsd.encap_content_info.econtent.as_ref().ok_or_else(bad)?;
+    let tst = parse_tst_info(econtent.value()).map_err(|_| bad())?;
+    if tst.hash_oid != OID_SHA256.to_string() || tst.imprint != imprint.as_slice() {
+        bail!("{host} returned a timestamp for different data — not used");
+    }
+    if tst.nonce.as_deref().map(|n| n.iter().skip_while(|b| **b == 0).copied().collect::<Vec<u8>>()) != Some(nonce.to_vec()) {
+        bail!("{host} returned a timestamp that does not match this request — not used");
+    }
+
+    let attr = x509_cert::attr::Attribute { oid: OID_TIMESTAMP_TOKEN, values: SetOfVec::try_from(vec![der::Any::from_der(token)?])? };
+    let mut unsigned: Vec<x509_cert::attr::Attribute> = si.unsigned_attrs.as_ref().map(|u| u.iter().cloned().collect()).unwrap_or_default();
+    unsigned.push(attr);
+    si.unsigned_attrs = Some(SetOfVec::try_from(unsigned)?);
+    let sd2 = SignedData { signer_infos: cms::signed_data::SignerInfos(SetOfVec::try_from(infos)?), ..sd };
+    let out = ContentInfo { content_type: ci.content_type, content: der::Any::encode_from(&sd2)? };
+    Ok(out.to_der()?)
+}
+
+/// Check the timestamp token attached to a signature: (time, authority, verified, note).
+fn check_timestamp(si: &cms::signed_data::SignerInfo) -> Option<(String, String, bool, Option<String>)> {
+    let attr = si.unsigned_attrs.as_ref()?.iter().find(|a| a.oid == OID_TIMESTAMP_TOKEN)?;
+    let token = attr.values.iter().next()?.to_der().ok()?;
+    let res = (|| -> Result<(String, String, bool, Option<String>)> {
+        let tci = ContentInfo::from_der(&token)?;
+        let tsd: SignedData = tci.content.decode_as()?;
+        if tsd.encap_content_info.econtent_type != OID_TST_INFO {
+            bail!("Not a timestamp token");
+        }
+        let econtent = tsd.encap_content_info.econtent.as_ref().ok_or_else(|| anyhow!("Empty timestamp token"))?;
+        let tst_bytes = econtent.value();
+        let tst = parse_tst_info(tst_bytes)?;
+        let tsi = tsd.signer_infos.0.iter().next().ok_or_else(|| anyhow!("Timestamp has no signer"))?;
+        let certs: Vec<Certificate> = tsd.certificates.as_ref().map(|c| c.0.iter().filter_map(|cc| if let CertificateChoices::Certificate(c) = cc { Some(c.clone()) } else { None }).collect()).unwrap_or_default();
+        let cert = match &tsi.sid {
+            SignerIdentifier::IssuerAndSerialNumber(ias) => certs.iter().find(|c| c.tbs_certificate.serial_number == ias.serial_number && c.tbs_certificate.issuer == ias.issuer),
+            SignerIdentifier::SubjectKeyIdentifier(_) => certs.first(),
+        };
+        let by = cert.map(|c| cn_of(&c.tbs_certificate.subject)).unwrap_or_default();
+        // 1) the token is about this signature value
+        let about_this = hash_by_oid(&tst.hash_oid, si.signature.as_bytes()).is_some_and(|h| h == tst.imprint);
+        if !about_this {
+            return Ok((tst.gen_time, by, false, Some("The timestamp does not belong to this signature".into())));
+        }
+        // 2) the authority's signature over the token verifies
+        let Some(cert) = cert else { return Ok((tst.gen_time, by, false, Some("The timestamp authority's certificate is not embedded".into()))) };
+        let attrs = tsi.signed_attrs.as_ref().ok_or_else(|| anyhow!("Timestamp without signed attributes"))?;
+        let digest_oid = tsi.digest_alg.oid.to_string();
+        let md = attrs.iter().find(|a| a.oid == OID_MESSAGE_DIGEST).and_then(|a| a.values.iter().next()).and_then(|v| OctetString::from_der(&v.to_der().ok()?).ok());
+        let content_ok = match (hash_by_oid(&digest_oid, tst_bytes), md) {
+            (Some(h), Some(md)) => md.as_bytes() == h.as_slice(),
+            _ => false,
+        };
+        if !content_ok {
+            return Ok((tst.gen_time, by, false, Some("The timestamp token was altered".into())));
+        }
+        let alg = tsi.signature_algorithm.oid.to_string();
+        if !alg.starts_with("1.2.840.113549.1.1.") {
+            return Ok((tst.gen_time, by, false, Some("The timestamp uses a signature type ChillPDF cannot check yet (the time shown is as stated by the authority)".into())));
+        }
+        let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&cert.tbs_certificate.subject_public_key_info.to_der()?)?;
+        let sigv = rsa::pkcs1v15::Signature::try_from(tsi.signature.as_bytes())?;
+        let signed_der = attrs.to_der()?;
+        let ok = match digest_oid.as_str() {
+            "2.16.840.1.101.3.4.2.3" => VerifyingKey::<sha2::Sha512>::new(pk).verify(&signed_der, &sigv).is_ok(),
+            "2.16.840.1.101.3.4.2.2" => VerifyingKey::<sha2::Sha384>::new(pk).verify(&signed_der, &sigv).is_ok(),
+            _ => VerifyingKey::<Sha256>::new(pk).verify(&signed_der, &sigv).is_ok(),
+        };
+        Ok((tst.gen_time, by, ok, (!ok).then(|| "The timestamp authority's signature does not verify".to_string())))
+    })();
+    Some(res.unwrap_or_else(|e| (String::new(), String::new(), false, Some(format!("Unreadable timestamp: {e}")))))
 }
 
 fn cmse(e: cms::builder::Error) -> anyhow::Error {
@@ -679,6 +981,12 @@ pub fn verify(data_dir: &Path, bytes: &[u8]) -> Result<Vec<SigReport>> {
                 SignerIdentifier::SubjectKeyIdentifier(_) => certs.first(),
             }
             .ok_or_else(|| anyhow!("Signer certificate not embedded"))?;
+            if let Some((time, by, ok, note)) = check_timestamp(si) {
+                rep.timestamp = (!time.is_empty()).then_some(time);
+                rep.timestamp_by = by;
+                rep.timestamp_ok = ok;
+                rep.timestamp_note = note;
+            }
             let d = describe("", cert);
             rep.signer = if !d.name.is_empty() { d.name.clone() } else { txt(b"Name") };
             rep.email = d.email.clone();

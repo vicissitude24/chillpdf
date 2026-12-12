@@ -3,6 +3,7 @@
 import * as bridge from './bridge.js';
 import { h, esc, toast, toastErr } from './ui.js';
 import { icon } from './icons.js';
+import { settings } from './store.js';
 
 export function cssFontFor(font) {
   const n = `${font?.family || ''} ${font?.name || ''}`.toLowerCase();
@@ -62,20 +63,21 @@ export class EditLayer {
 
   async data(i) {
     const c = this.cache.get(i);
-    if (c && c.rev === this.tab.rev) return c;
-    const [lines, objs] = await Promise.all([bridge.call('text_lines', { doc: this.tab.id, page: i }), bridge.call('objects', { doc: this.tab.id, page: i })]);
-    const d = { rev: this.tab.rev, lines, objs };
+    if (c && c.rev === this.tab.rev && c.paraMode === (settings.editParagraphs !== false)) return c;
+    const paraMode = settings.editParagraphs !== false;
+    const [lines, objs] = await Promise.all([bridge.call(paraMode ? 'paragraphs' : 'text_lines', { doc: this.tab.id, page: i }), bridge.call('objects', { doc: this.tab.id, page: i })]);
+    const d = { rev: this.tab.rev, lines, objs, paraMode };
     this.cache.set(i, d);
     return d;
   }
 
   async ensure(p) {
     const existing = p.layers.querySelector('.editlayer');
-    if (existing && existing.dataset.rev === String(this.tab.rev)) return;
+    if (existing && existing.dataset.rev === String(this.tab.rev) && existing.dataset.para === String(settings.editParagraphs !== false)) return;
     const d = await this.data(p.i);
     if (!this.active) return;
     p.layers.querySelector('.editlayer')?.remove();
-    const layer = h(`<div class="editlayer" data-rev="${this.tab.rev}"></div>`);
+    const layer = h(`<div class="editlayer" data-rev="${this.tab.rev}" data-para="${d.paraMode}"></div>`);
     // images & vector objects first (below text boxes)
     for (const o of d.objs) {
       if (o.kind !== 'image' && o.kind !== 'path' && o.kind !== 'form') continue;
@@ -87,7 +89,8 @@ export class EditLayer {
       layer.appendChild(b);
     }
     for (const ln of d.lines) {
-      const b = h(`<div class="ob text" title="Click to edit: ${esc(ln.font.name)} ${ln.size.toFixed(1)}pt"></div>`);
+      const tip = ln.invisible ? 'Scanned text (OCR) — click to edit' : `Click to edit: ${esc(ln.font.name)} ${ln.size.toFixed(1)}pt`;
+      const b = h(`<div class="ob text ${ln.invisible ? 'ocr' : ''} ${ln.lines?.length > 1 ? 'para' : ''}" title="${tip}"></div>`);
       Object.assign(b.style, { left: `${ln.rect.x - 1}px`, top: `${ln.rect.y - 1}px`, width: `${ln.rect.w + 2}px`, height: `${ln.rect.h + 2}px` });
       b.onpointerdown = (e) => this.startTextDrag(e, p, ln, b);
       layer.appendChild(b);
@@ -123,10 +126,11 @@ export class EditLayer {
     const upx = async (ev) => {
       window.removeEventListener('pointermove', mv);
       window.removeEventListener('pointerup', upx);
-      if (!moved) return this.editLine(p, ln, box);
+      // paragraphs and OCR text re-wrap in the engine; single visible lines edit 1:1
+      if (!moved) return ln.lines || ln.invisible ? this.editPara(p, ln.lines ? ln : { ...ln, lines: [{ ids: ln.ids, text: ln.text, rect: ln.rect }], leading: ln.size * 1.2 }, box) : this.editLine(p, ln, box);
       const dx = (ev.clientX - start.x) / this.viewer.zoom;
       const dy = (ev.clientY - start.y) / this.viewer.zoom;
-      await this.tab.engineOp(() => bridge.call('move_objects', { doc: this.tab.id, page: p.i, ids: ln.ids, dx, dy }), [p.i]);
+      await this.tab.engineOp(() => bridge.call('move_objects', { doc: this.tab.id, page: p.i, ids: ln.lines ? ln.lines.flatMap((l) => l.ids) : ln.ids, dx, dy }), [p.i]);
     };
     window.addEventListener('pointermove', mv);
     window.addEventListener('pointerup', upx);
@@ -227,6 +231,148 @@ export class EditLayer {
     const range = document.createRange();
     range.selectNodeContents(ed);
     const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(range);
+  }
+
+  /** Floating style bar shared by the line and paragraph editors. */
+  styleBar(ed, style, apply, onCancel) {
+    const bar = h(`<div class="ctxbar edit-ctx">
+      <button class="iconbtn" data-a="smaller" title="Smaller">A−</button><span class="small" data-v="size">${style.size.toFixed(1)}</span><button class="iconbtn" data-a="bigger" title="Larger">A+</button>
+      <button class="iconbtn ${style.bold ? 'on' : ''}" data-a="bold" title="Bold">${icon('bold')}</button>
+      <button class="iconbtn ${style.italic ? 'on' : ''}" data-a="italic" title="Italic">${icon('italic')}</button>
+      <input type="color" data-a="color" value="${/^#/.test(style.color) ? style.color : '#000000'}" title="Text colour">
+      <button class="iconbtn" data-a="ok" title="Apply (Enter)">${icon('check')}</button>
+      <button class="iconbtn" data-a="cancel" title="Cancel (Esc)">${icon('close')}</button></div>`);
+    document.body.appendChild(bar);
+    const r = ed.getBoundingClientRect();
+    bar.style.left = `${Math.max(8, Math.min(innerWidth - bar.offsetWidth - 8, r.left))}px`;
+    bar.style.top = `${Math.max(56, r.top - bar.offsetHeight - 8)}px`;
+    bar.onpointerdown = (e) => {
+      if (e.target.tagName !== 'INPUT') e.preventDefault();
+    };
+    bar.onclick = (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (!a || a === 'color') return;
+      if (a === 'smaller') style.size = Math.max(3, style.size - 0.5);
+      if (a === 'bigger') style.size += 0.5;
+      if (a === 'bold') style.bold = !style.bold;
+      if (a === 'italic') style.italic = !style.italic;
+      if (a === 'ok') return ed.blur();
+      if (a === 'cancel') {
+        onCancel();
+        return ed.blur();
+      }
+      bar.querySelector('[data-v=size]').textContent = style.size.toFixed(1);
+      bar.querySelector('[data-a=bold]').classList.toggle('on', style.bold);
+      bar.querySelector('[data-a=italic]').classList.toggle('on', style.italic);
+      apply();
+      ed.focus();
+    };
+    bar.querySelector('[data-a=color]').oninput = (e) => {
+      style.color = e.target.value;
+      apply();
+    };
+    return bar;
+  }
+
+  /** Edit a whole paragraph: the text re-wraps inside the paragraph's own width. */
+  editPara(p, para, box) {
+    this.clearSel();
+    document.querySelectorAll('.inline-editor').forEach((x) => x.blur());
+    const bg = sampleBg(p, para.lines[0].rect, this.viewer.zoom);
+    const ed = h('<div class="inline-editor para" contenteditable="true" spellcheck="false"></div>');
+    // Every original line starts on its own row, exactly as on the page. Those row breaks are
+    // "soft" (the text flows across them again when applied); Shift+Enter adds a hard break.
+    const original = para.lines.map((l) => l.text.trim().replace(/\s+/g, ' '));
+    original.forEach((row, i) => {
+      if (i) ed.appendChild(h('<br data-soft="1">'));
+      ed.appendChild(document.createTextNode(row));
+    });
+    const readText = () => {
+      let out = '';
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 3) out += c.nodeValue;
+          else if (c.nodeName === 'BR') out += c.dataset.soft ? ' ' : '\n';
+          else {
+            if (out && !out.endsWith('\n')) out += '\n';
+            walk(c);
+          }
+        }
+      };
+      walk(ed);
+      return out.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n+$/, '').trim();
+    };
+    const orig = { size: para.size, color: para.color, bold: !!para.font.bold, italic: !!para.font.italic };
+    const style = { ...orig };
+    const lead = Math.max(para.leading || 0, para.size * 1.05);
+    const top = para.lines[0].rect.y - Math.max(0, (lead - para.lines[0].rect.h) / 2);
+    const apply = () => {
+      const k = style.size / orig.size;
+      ed.style.cssText = `left:${para.rect.x}px;top:${top}px;min-width:${para.rect.w}px;min-height:${para.rect.h}px;font-size:${style.size}px;line-height:${lead * k}px;font-family:${para.invisible ? "'Arial', 'Liberation Sans', sans-serif" : cssFontFor(para.font)};font-weight:${style.bold ? 700 : 400};font-style:${style.italic ? 'italic' : 'normal'};color:${para.invisible && style.color === orig.color ? '#111' : style.color};background:${bg}`;
+    };
+    apply();
+    p.layers.appendChild(ed);
+    box.style.visibility = 'hidden';
+    let cancelled = false;
+    let done = false;
+    const bar = this.styleBar(ed, style, apply, () => (cancelled = true));
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      const text = readText();
+      ed.remove();
+      bar.remove();
+      box.style.visibility = '';
+      if (cancelled) return;
+      const st = {};
+      if (Math.abs(style.size - orig.size) > 0.01) st.size = style.size;
+      if (style.color !== orig.color) st.color = style.color;
+      if (style.bold !== orig.bold) st.bold = style.bold;
+      if (style.italic !== orig.italic) st.italic = style.italic;
+      if (text === original.join(' ') && !Object.keys(st).length) return;
+      try {
+        const r = await this.tab.engineOp(() => bridge.call('edit_paragraph', { doc: this.tab.id, page: p.i, lines: para.lines.map((l) => l.ids), text, style: st }), [p.i]);
+        if (!r) return;
+        if (r.revealed) toast(`Scanned text replaced with real text (${r.font_used}) — check that it matches the page`, '', 5200);
+        else if (!r.kept_font) toast(`Embedded font lacked some characters — matched with ${r.font_used}`, '', 4200);
+        else if (r.overlaps) toast('The paragraph now runs into the content below it — there was no room to move that down. Shorten the text, reduce the size or drag the paragraph.', '', 6500);
+        else if (r.shifted) toast(`Paragraph re-wrapped: ${r.lines_before} → ${r.lines_after} lines. The content below moved down to make room.`, '', 3800);
+        else if (r.lines_after !== r.lines_before) toast(`Paragraph re-wrapped: ${r.lines_before} → ${r.lines_after} lines`, '', 2600);
+      } catch (err) {
+        toastErr(err);
+      }
+    };
+    ed.addEventListener('blur', () => setTimeout(() => (!bar.matches(':hover') || done ? finish() : null), 0));
+    ed.addEventListener('focusout', (e) => {
+      if (!bar.contains(e.relatedTarget)) finish();
+    });
+    ed.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        ed.blur();
+      } else if (e.key === 'Enter') {
+        // plain line break instead of the browser's <div> wrapping
+        e.preventDefault();
+        document.execCommand('insertLineBreak');
+      }
+      if (e.key === 'Escape') {
+        cancelled = true;
+        ed.blur();
+      }
+    });
+    ed.addEventListener('paste', (e) => {
+      e.preventDefault();
+      document.execCommand('insertText', false, (e.clipboardData?.getData('text/plain') || '').replace(/\r/g, ''));
+    });
+    ed.focus();
+    // caret at the click position when possible, otherwise at the end
+    const s = getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    range.collapse(false);
     s.removeAllRanges();
     s.addRange(range);
   }

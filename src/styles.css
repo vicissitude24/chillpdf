@@ -46,6 +46,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 ::selection { background: var(--sel); }
 #app { height: 100%; display: flex; flex-direction: column; }
 .hidden { display: none !important; }
+[hidden] { display: none !important; }
 .grow { flex: 1; min-width: 0; }
 .row { display: flex; align-items: center; gap: 8px; }
 .col { display: flex; flex-direction: column; gap: 8px; }
@@ -81,7 +82,7 @@ svg.i { width: 20px; height: 20px; flex: none; stroke: currentColor; fill: none;
 /* ------------------------------------------------------------------ inputs */
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field > span { font-size: 12px; font-weight: 600; color: var(--ink-2); }
-input[type=text], input[type=password], input[type=email], input[type=number], input[type=search], select, textarea {
+input:not([type]), input[type=text], input[type=url], input[type=password], input[type=email], input[type=number], input[type=search], select, textarea {
   height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--panel); outline: none; min-width: 0; transition: border-color .15s, box-shadow .15s; }
 textarea { height: auto; padding: 9px 12px; resize: vertical; line-height: 1.45; }
 input:focus, select:focus, textarea:focus { border-color: var(--brand-2); box-shadow: var(--focus); }
@@ -176,6 +177,9 @@ label.check input { width: 17px; height: 17px; accent-color: var(--brand); flex:
 .editlayer .ob:hover { border-color: rgba(37,99,235,.7); background: rgba(37,99,235,.06); }
 .editlayer .ob.sel { border: 1.5px solid #2563eb; background: rgba(37,99,235,.06); }
 .editlayer .ob.text:hover { cursor: text; }
+.editlayer .ob.text.ocr { border-color: rgba(217,119,6,.35); }
+.editlayer .ob.text.ocr:hover { border-color: rgba(217,119,6,.9); background: rgba(217,119,6,.08); }
+.inline-editor.para { padding: 0 1px; }
 .inline-editor { position: absolute; z-index: 30; white-space: pre; outline: 2px solid #2563eb; outline-offset: 1px; min-width: 20px; line-height: 1.15; padding: 0; margin: 0; caret-color: #2563eb; }
 .handle { position: absolute; width: 12px; height: 12px; background: #fff; border: 2px solid #2563eb; border-radius: 50%; z-index: 31; touch-action: none; }
 .selbox { position: absolute; border: 1.5px solid #2563eb; z-index: 30; pointer-events: none; border-radius: 2px; }
@@ -203,8 +207,13 @@ body.no-sidebar .statusbar { transform: translateX(-50%); }
 .statusbar .sb-info { color: var(--ink-3); font-size: 11.5px; padding: 0 6px; white-space: nowrap; }
 .statusbar .sb-info:empty { display: none; }
 
-.searchbar { position: absolute; top: 12px; right: 18px; z-index: 35; display: flex; align-items: center; gap: 4px; padding: 6px; background: var(--elev); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-lg); animation: pop .12s ease-out; }
+.searchbar { position: absolute; top: 12px; right: 18px; z-index: 35; display: flex; flex-direction: column; gap: 6px; padding: 6px; background: var(--elev); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-lg); animation: pop .12s ease-out; }
 .searchbar input { width: 240px; height: 34px; border-radius: 9px; }
+.searchbar .sb-row { display: flex; align-items: center; gap: 4px; }
+.searchbar .sb-replace { display: none; }
+.searchbar.with-replace .sb-replace { display: flex; }
+.searchbar .sb-replace input { flex: 1; width: auto; padding: 0 10px; border: 1px solid var(--line-2); background: var(--panel); color: var(--ink); }
+.searchbar.with-replace [data-k=toggle] { background: var(--accent-soft, rgba(37,99,235,.12)); color: var(--accent, #2563eb); }
 .searchbar .iconbtn { width: 32px; height: 32px; }
 
 /* ------------------------------------------------------------------ home */

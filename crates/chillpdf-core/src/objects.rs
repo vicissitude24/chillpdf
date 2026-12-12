@@ -35,6 +35,9 @@ pub struct ObjInfo {
     pub color: Option<String>,
     /// rotation in view space, degrees
     pub angle: f64,
+    /// text render mode 3 (the invisible layer OCR adds over a scan)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
 }
 
 /// A visual text line made of one or more adjacent text objects with the same style.
@@ -50,6 +53,8 @@ pub struct TextLine {
     /// baseline origin of the first object, view space
     pub bx: f64,
     pub by: f64,
+    /// invisible OCR text lying over a scanned image
+    pub invisible: bool,
 }
 
 #[derive(Deserialize, Debug, Default, Clone)]
@@ -80,7 +85,7 @@ fn kind_name(t: i32) -> &'static str {
 }
 
 impl Engine {
-    fn obj(&mut self, doc: u32, page: i32, idx: i32) -> Result<(FPDF_PAGE, FPDF_PAGEOBJECT)> {
+    pub(crate) fn obj(&mut self, doc: u32, page: i32, idx: i32) -> Result<(FPDF_PAGE, FPDF_PAGEOBJECT)> {
         let p = self.page(doc, page)?;
         let o = unsafe { self.b.FPDFPage_GetObject(p, idx) };
         if o.is_null() {
@@ -89,19 +94,19 @@ impl Engine {
         Ok((p, o))
     }
 
-    fn obj_bounds(&self, o: FPDF_PAGEOBJECT, m: &Mat) -> VRect {
+    pub(crate) fn obj_bounds(&self, o: FPDF_PAGEOBJECT, m: &Mat) -> VRect {
         let (mut l, mut bo, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
         unsafe { self.b.FPDFPageObj_GetBounds(o, &mut l, &mut bo, &mut r, &mut t) };
         VRect::from_bounds(m.map_rect([l as f64, bo as f64, r as f64, t as f64]))
     }
 
-    fn obj_matrix(&self, o: FPDF_PAGEOBJECT) -> Mat {
+    pub(crate) fn obj_matrix(&self, o: FPDF_PAGEOBJECT) -> Mat {
         let mut fm = FS_MATRIX { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
         unsafe { self.b.FPDFPageObj_GetMatrix(o, &mut fm) };
         Mat::from_fs(&fm)
     }
 
-    fn font_desc(&self, f: FPDF_FONT) -> FontDesc {
+    pub(crate) fn font_desc(&self, f: FPDF_FONT) -> FontDesc {
         let b = self.b;
         let name = bytes_to_string(read_bytes(|buf, len| unsafe { b.FPDFFont_GetBaseFontName(f, buf as *mut _, len as _) as _ }));
         let family = bytes_to_string(read_bytes(|buf, len| unsafe { b.FPDFFont_GetFamilyName(f, buf as *mut _, len as _) as _ }));
@@ -120,13 +125,13 @@ impl Engine {
         }
     }
 
-    fn text_of(&mut self, doc: u32, page: i32, o: FPDF_PAGEOBJECT) -> Result<String> {
+    pub(crate) fn text_of(&mut self, doc: u32, page: i32, o: FPDF_PAGEOBJECT) -> Result<String> {
         let tp = self.text_page(doc, page)?;
         let b = self.b;
         Ok(read_wide(|buf, len| unsafe { b.FPDFTextObj_GetText(o, tp, buf as *mut _, len) }))
     }
 
-    fn fill_hex(&self, o: FPDF_PAGEOBJECT) -> String {
+    pub(crate) fn fill_hex(&self, o: FPDF_PAGEOBJECT) -> String {
         let (mut r, mut g, mut bl, mut a) = (0 as c_uint, 0 as c_uint, 0 as c_uint, 0 as c_uint);
         unsafe { self.b.FPDFPageObj_GetFillColor(o, &mut r, &mut g, &mut bl, &mut a) };
         color_to_hex(r, g, bl)
@@ -143,7 +148,7 @@ impl Engine {
             let rect = self.obj_bounds(o, &info.m);
             let om = self.obj_matrix(o).then(&info.m);
             let angle = om.b.atan2(om.a).to_degrees();
-            let mut oi = ObjInfo { idx, kind: kind_name(t), rect, text: None, font: None, size: None, color: None, angle };
+            let mut oi = ObjInfo { idx, kind: kind_name(t), rect, text: None, font: None, size: None, color: None, angle, invisible: false };
             if t == OBJ_TEXT {
                 let f = unsafe { self.b.FPDFTextObj_GetFont(o) };
                 let mut fs = 0f32;
@@ -153,6 +158,7 @@ impl Engine {
                 oi.size = Some(fs as f64 * scale);
                 oi.color = Some(self.fill_hex(o));
                 oi.text = Some(self.text_of(doc, page, o)?);
+                oi.invisible = unsafe { self.b.FPDFTextObj_GetTextRenderMode(o) } == TEXT_RENDER_INVISIBLE;
             }
             out.push(oi);
         }
@@ -176,7 +182,24 @@ impl Engine {
             let font = oi.font.clone().unwrap();
             let size = oi.size.unwrap_or(12.0);
             let color = oi.color.clone().unwrap_or_else(|| "#000000".into());
-            if let Some(last) = lines.last_mut() {
+            if let Some(last) = lines.last_mut().filter(|l| l.invisible && oi.invisible) {
+                // OCR words: every word has its own box height, so join by vertical overlap.
+                let overlap = (last.rect.y + last.rect.h).min(oi.rect.y + oi.rect.h) - last.rect.y.max(oi.rect.y);
+                let gap = oi.rect.x - (last.rect.x + last.rect.w);
+                let hh = last.rect.h.max(oi.rect.h);
+                if overlap > 0.4 * last.rect.h.min(oi.rect.h) && gap > -0.3 * hh && gap < 1.6 * hh {
+                    let keep = last.text.trim_end().len();
+                    last.text.truncate(keep);
+                    last.text.push(' ');
+                    last.text.push_str(text.trim());
+                    last.ids.push(oi.idx);
+                    let b0 = last.rect.bounds();
+                    let b1 = oi.rect.bounds();
+                    last.rect = VRect::from_bounds([b0[0].min(b1[0]), b0[1].min(b1[1]), b0[2].max(b1[2]), b0[3].max(b1[3])]);
+                    last.size = last.size.max(size);
+                    continue;
+                }
+            } else if let Some(last) = lines.last_mut().filter(|l| l.invisible == oi.invisible) {
                 let same_style = last.font.name == font.name && (last.size - size).abs() < 0.3 && last.color == color && (last.angle - oi.angle).abs() < 0.5;
                 let same_base = (last.by - by).abs() < size * 0.2;
                 let gap = oi.rect.x - (last.rect.x + last.rect.w);
@@ -192,7 +215,7 @@ impl Engine {
                     continue;
                 }
             }
-            lines.push(TextLine { ids: vec![oi.idx], text, rect: oi.rect, font, size, color, angle: oi.angle, bx, by });
+            lines.push(TextLine { ids: vec![oi.idx], text, rect: oi.rect, font, size, color, angle: oi.angle, bx, by, invisible: oi.invisible });
         }
         Ok(lines)
     }
@@ -321,7 +344,7 @@ impl Engine {
     }
 
     /// Text direction matrix so new content appears upright in the viewer.
-    fn upright(&mut self, doc: u32, page: i32, vx: f64, vy: f64) -> Result<Mat> {
+    pub(crate) fn upright(&mut self, doc: u32, page: i32, vx: f64, vy: f64) -> Result<Mat> {
         let info = self.page_info(doc, page)?;
         let inv = info.m.invert();
         let (ax, ay) = inv.apply_vec(1.0, 0.0);
