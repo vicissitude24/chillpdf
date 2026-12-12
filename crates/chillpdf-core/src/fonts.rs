@@ -149,7 +149,7 @@ impl FontIndex {
         FontIndex { entries }
     }
 
-    fn pick(&self, family: &str, bold: bool, italic: bool) -> Option<&FontEntry> {
+    pub(crate) fn pick(&self, family: &str, bold: bool, italic: bool) -> Option<&FontEntry> {
         let cands: Vec<&FontEntry> = self.entries.iter().filter(|e| e.family == family).collect();
         if cands.is_empty() {
             return None;

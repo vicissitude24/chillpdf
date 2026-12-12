@@ -25,3 +25,5 @@ pub mod ltv;
 pub mod office;
 pub mod reflow;
 pub mod word;
+pub mod pdfa;
+pub(crate) mod pdfa_fonts;

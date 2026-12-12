@@ -358,6 +358,8 @@ const RIBBONS = [
       { k: 'toppt', label: 'To PowerPoint', icon: 'slides', act: (t) => tools.toPowerPoint(t) },
       { k: 'toword', label: 'To Word', icon: 'word', act: (t) => tools.toWord(t) },
       { k: 'toworddrive', label: 'To Word (Drive)', icon: 'drive', act: (t) => drive.pdfToWord(t) },
+      { k: 'topdfa', label: 'To PDF/A', icon: 'archive', act: (t) => tools.toPdfA(t) },
+      { k: 'checkpdfa', label: 'Check PDF/A', icon: 'archivecheck', act: (t) => tools.checkPdfA(t) },
       '|',
       { k: 'scan', label: 'Scan pages', icon: 'scanner', act: (t) => tools.scanInto(t) },
       { k: 'imgadd', label: 'Images → pages', icon: 'upload', act: (t) => tools.imagesInto(t) },

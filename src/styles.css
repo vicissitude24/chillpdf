@@ -470,3 +470,9 @@ section:first-child > .reader-page { margin-top: 0; }
 .batch-ops { display: flex; flex-direction: column; gap: 8px; }
 .batch-ops .sub { display: flex; gap: 8px; margin: -2px 0 2px 26px; flex-wrap: wrap; }
 .batch-ops .sub > * { flex: 1; min-width: 130px; }
+
+/* PDF/A reports */
+.pdfa-report h4 { margin: 14px 0 4px; font-size: 13px; }
+.pdfa-report .pdfa-list { margin: 6px 0 2px; padding-left: 20px; line-height: 1.5; font-size: 12.5px; }
+.pdfa-report .pdfa-list li { margin: 2px 0; }
+.pdfa-report .small { font-size: 12px; margin-top: 4px; }

@@ -746,6 +746,62 @@ export async function toWord(t) {
   }
   toast(`Word file saved: ${bits.join(' · ')}. Compare it with the PDF before sending it on.`, 'ok', 8000);
 }
+function pdfaList(items) {
+  return `<ul class="pdfa-list">${items.map((i) => `<li>${i}</li>`).join('')}</ul>`;
+}
+function pdfaIssue(i) {
+  const where = i.pages.length ? ` <span class="muted">— page${i.pages.length > 1 ? 's' : ''} ${esc(i.pages.slice(0, 12).join(', '))}${i.pages.length > 12 ? ' …' : ''}</span>` : '';
+  return `${esc(i.text)}${where}`;
+}
+const PDFA_SCOPE = 'ChillPDF checks the PDF/A-2b rules that fail most often (fonts, colour, metadata, scripts, attachments, annotations). It is not a formal ISO 19005 certification — if an archive or authority asks for proof, also validate the file with veraPDF, which is free.';
+export async function toPdfA(t) {
+  const m = t.info?.meta || {};
+  const signed = (t.info?.signatures || 0) > 0;
+  const r = await formBox(
+    'Convert to PDF/A',
+    [
+      { name: 'title', label: 'Title', value: m.Title || baseName(t) },
+      { name: 'author', label: 'Author', value: m.Author || settings.author || '' },
+      { name: 'pictures', type: 'check', value: true, label: 'Turn pages that cannot be repaired into pictures (their text can then no longer be selected)' },
+    ],
+    'Convert',
+    {
+      intro:
+        'PDF/A is the format for long-term archiving: everything needed to show the pages later is stored inside the file. ChillPDF saves a <b>PDF/A-2b copy</b> and leaves this document as it is. Fonts are embedded, a colour profile and archive metadata are added, and scripts, attachments, passwords and hidden notes are removed.' +
+        (signed ? '<br><br><b>This document is signed.</b> Converting rewrites the file, so the copy cannot keep the signatures — keep the signed original, and sign the PDF/A copy again if it needs a signature.' : ''),
+    },
+  );
+  if (!r) return;
+  const tg = await bridge.saveTarget(`${baseName(t)}_PDFA.pdf`, 'pdf');
+  if (!tg) return;
+  const res = await withBusy('Converting to PDF/A…', () => withConvertSource(t, (doc) => bridge.call('pdfa_convert', { doc, out: tg.path, opts: { title: r.title, author: r.author, pictures: r.pictures, dpi: 200 } })));
+  await bridge.finishSave(tg);
+  let html = res.ok
+    ? `<div class="note ok"><b>PDF/A-2b copy saved</b> (${fmtBytes(res.size)}). It passes ChillPDF’s check.</div>`
+    : `<div class="note warn"><b>The copy was saved, but it is not PDF/A yet.</b> What is still in the way:${pdfaList(res.remaining.map(pdfaIssue))}${r.pictures ? '' : 'Converting again with “Turn pages that cannot be repaired into pictures” switched on usually solves font and colour problems.'}</div>`;
+  const done = [...res.changes.map(esc)];
+  if (res.fonts.length) done.push(`Fonts embedded: ${esc(res.fonts.join(', '))}`);
+  done.push('Archive metadata, an sRGB colour profile and a file identifier added');
+  html += `<h4>What was changed</h4>${pdfaList(done)}`;
+  if (res.picture_why.length) html += `<h4>Pages that became pictures</h4>${pdfaList(res.picture_why.map(esc))}<div class="muted small">They look the same, but their text can no longer be selected or searched. Run OCR on the copy if you need that.</div>`;
+  html += `<div class="note" style="margin-top:12px">${PDFA_SCOPE}<br><br>Editing the PDF/A copy afterwards can break the format, so convert as the last step. Signing it in ChillPDF keeps it PDF/A.</div>`;
+  await modal({ title: res.ok ? 'PDF/A copy saved' : 'Saved — not PDF/A yet', body: h(`<div class="pdfa-report">${html}</div>`), wide: true });
+}
+export async function checkPdfA(t) {
+  const res = await withBusy('Checking against PDF/A…', () => withConvertSource(t, (doc) => bridge.call('pdfa_check', { doc })));
+  const claim = res.claim ? `The file says it is <b>${esc(res.claim)}</b>.` : 'The file does not say it is PDF/A.';
+  let html;
+  if (res.ok) html = `<div class="note ok">${claim} <b>No problems found.</b></div>`;
+  else html = `<div class="note warn">${claim} <b>${res.issues.length} problem${res.issues.length > 1 ? 's' : ''} found:</b>${pdfaList(res.issues.map(pdfaIssue))}</div>`;
+  html += `<div class="note" style="margin-top:12px">${PDFA_SCOPE}</div>`;
+  const go = await modal({
+    title: 'PDF/A check',
+    body: h(`<div class="pdfa-report">${html}</div>`),
+    wide: true,
+    buttons: res.ok ? [{ label: 'Close', value: null }] : [{ label: 'Close', value: null }, { label: 'Convert to PDF/A…', kind: 'primary', value: 'convert' }],
+  });
+  if (go === 'convert') await toPdfA(t);
+}
 export async function toPowerPoint(t) {
   const r = await formBox(
     'Convert to PowerPoint',

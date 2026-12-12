@@ -52,8 +52,10 @@ const OID_CURVE_P256: &str = "1.2.840.10045.3.1.7";
 const OID_CURVE_P384: &str = "1.3.132.0.34";
 
 /// Room reserved for the CMS signature (a timestamp token with its TSA chain needs more).
+/// Both stay under 32767 bytes, the longest string PDF/A allows, so that signing a
+/// PDF/A file keeps it PDF/A.
 const SIG_PLACEHOLDER_BYTES: usize = 24 * 1024;
-const SIG_PLACEHOLDER_BYTES_TS: usize = 40 * 1024;
+const SIG_PLACEHOLDER_BYTES_TS: usize = 30 * 1024;
 
 /// A signing key that lives outside ChillPDF: the Windows certificate store, a smart
 /// card or a USB token. The private key never leaves its store — ChillPDF hands over the
@@ -102,6 +104,10 @@ pub struct SignOpts {
     /// user->view matrix of `page` (supplied by the engine)
     #[serde(skip)]
     pub matrix: Option<crate::ffi::Mat>,
+    /// TrueType file for the text of the visible stamp; embedded so that the signature
+    /// looks the same everywhere and a PDF/A file stays PDF/A
+    #[serde(skip)]
+    pub font: Option<Vec<u8>>,
     /// optional handwritten signature image (PNG/JPEG data URL or base64)
     pub image: Option<String>,
     #[serde(default = "yes")]
@@ -576,7 +582,39 @@ pub fn sign_with(bytes: &[u8], chain: &[Certificate], raw: &dyn Fn(&[u8]) -> Res
             res.set("XObject", dictionary! { "Im1" => im_id });
         }
         if has_text {
-            let font = inc.new_document.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+            let probe = dictionary! { "Subtype" => "TrueType", "Encoding" => "WinAnsiEncoding" };
+            let embedded = opts.font.as_deref().and_then(|data| crate::pdfa_fonts::build_simple(&inc.new_document, &probe, data, false).ok());
+            let font = match embedded {
+                Some(e) => {
+                    let mut file = Stream::new(dictionary! { "Length1" => e.program.len() as i64 }, e.program.clone());
+                    file.compress()?;
+                    let file_id = inc.new_document.add_object(file);
+                    let ps = format!("CPDFSG+{}", e.ps_name).into_bytes();
+                    let fd = inc.new_document.add_object(dictionary! {
+                        "Type" => "FontDescriptor",
+                        "FontName" => Object::Name(ps.clone()),
+                        "Flags" => e.flags,
+                        "FontBBox" => Object::Array(e.bbox.iter().map(|v| Object::Integer(*v)).collect()),
+                        "ItalicAngle" => Object::Real(e.italic_angle),
+                        "Ascent" => e.ascent,
+                        "Descent" => e.descent,
+                        "CapHeight" => e.cap_height,
+                        "StemV" => 80i64,
+                        "FontFile2" => file_id,
+                    });
+                    inc.new_document.add_object(dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "TrueType",
+                        "BaseFont" => Object::Name(ps),
+                        "FirstChar" => e.first as i64,
+                        "LastChar" => e.first as i64 + e.widths.len() as i64 - 1,
+                        "Widths" => Object::Array(e.widths.iter().map(|w| Object::Integer(*w)).collect()),
+                        "FontDescriptor" => fd,
+                        "Encoding" => e.encoding.clone(),
+                    })
+                }
+                None => inc.new_document.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" }),
+            };
             res.set("Font", dictionary! { "F1" => font });
             let tx = if opts.image.is_some() { img_w + 4.0 } else { 4.0 };
             let mut lines: Vec<String> = Vec::new();

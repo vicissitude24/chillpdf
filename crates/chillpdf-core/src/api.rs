@@ -272,6 +272,7 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             if let Some(sign) = a.get("sign").filter(|v| !v.is_null()) {
                 let id: String = arg(sign, "id")?;
                 let mut so: crate::sign::SignOpts = opt(sign, "opts").unwrap_or_default();
+                so.font = e.fonts().pick("liberationsans", false, false).map(|f| f.path.clone()).and_then(|p| std::fs::read(p).ok());
                 if let Some(p) = so.page {
                     so.matrix = Some(e.page_info(doc()?, p)?.m);
                 }
@@ -373,6 +374,15 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
             json!(crate::word::export_docx(e, d, &pages, &arg::<String>(a, "out")?, &opt(a, "opts").unwrap_or_default())?)
         }
+        "pdfa_convert" => {
+            let (bytes, res) = e.pdfa_convert(doc()?, &opt(a, "opts").unwrap_or_default())?;
+            let mut v = json!(res);
+            let w = write_out(&arg::<String>(a, "out")?, &bytes)?;
+            v["path"] = w["path"].clone();
+            v["size"] = w["size"].clone();
+            v
+        }
+        "pdfa_check" => json!(e.pdfa_check(doc()?)?),
         "export_pptx" => {
             let d = doc()?;
             let n = e.page_count(d)?;

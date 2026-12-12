@@ -83,6 +83,8 @@ const P = {
   form: 'M4 5h16v14H4zM7 9h4M7 13h10M7 16h6M14 8h3v2h-3z',
   convert: 'M7 3v10M3 9l4 4 4-4M17 21V11M13 15l4-4 4 4',
   word: 'M5 3h10l4 4v14H5zM8 11l1.5 6L12 12l2.5 5L16 11',
+  archive: 'M3 4h18v5H3zM5 9v11h14V9M10 13h4',
+  archivecheck: 'M3 4h18v5H3zM5 9v11h14V9M9 14.5l2.2 2.2L15.5 12.5',
   excel: 'M4 5h16v14H4zM4 10h16M4 14.5h16M10 5v14',
   slides: 'M3 5h18v11H3zM12 16v4M8 20h8M7 9h6M7 12h10',
   pdf: 'M5 3h10l4 4v14H5zM8 16v-5h1.5a1.5 1.5 0 0 1 0 3H8M13 11v5h1a2 2 0 0 0 2-2v-1a2 2 0 0 0-2-2z',
