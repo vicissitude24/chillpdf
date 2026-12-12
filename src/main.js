@@ -132,7 +132,8 @@ root.innerHTML = `
       <button class="iconbtn" data-act="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
       <button class="iconbtn" data-act="redo" title="Redo (Ctrl+Y)">${icon('redo')}</button>
       <button class="iconbtn" data-act="search" title="Find (Ctrl+F)">${icon('search')}</button>
-      <button class="iconbtn" data-act="save" title="Save (Ctrl+S)">${icon('save')}</button>
+      <button class="iconbtn mobile-only" data-act="save" title="Save (Ctrl+S)">${icon('save')}</button>
+      <button class="btn sm primary save-btn" data-act="save" title="Save (Ctrl+S)">${icon('save')}<span>Save</span></button>
       <button class="iconbtn" data-act="more" title="More">${icon('more')}</button>
     </div>
     <button class="iconbtn home-only" data-act="open" title="Open PDF (Ctrl+O)">${icon('open')}</button>
@@ -339,9 +340,12 @@ function renderRibbon() {
   const strip = $('.bottombar .sheet-tools');
   body.innerHTML = '';
   strip.innerHTML = '';
+  let group = h('<div class="rgroup"></div>');
+  body.appendChild(group);
   for (const it of def.items) {
     if (it === '|') {
-      body.appendChild(h('<div class="rsep"></div>'));
+      group = h('<div class="rgroup"></div>');
+      body.appendChild(group);
       continue;
     }
     const mk = () => {
@@ -349,7 +353,7 @@ function renderRibbon() {
       b.onclick = () => (it.tool ? setTool(t, it.tool) : Promise.resolve(it.act(t, b)).catch(toastErr));
       return b;
     };
-    body.appendChild(mk());
+    group.appendChild(mk());
     if (!it.desktop) strip.appendChild(mk());
   }
   const modes = $('.bottombar .modes');
@@ -393,17 +397,19 @@ function renderStatus() {
   const t = app.active;
   const sb = $('.statusbar');
   if (!t) return;
+  const info = [t.info.encrypted ? 'Protected' : '', t.info.signatures ? `${t.info.signatures} signature${t.info.signatures > 1 ? 's' : ''}` : '', t.items.length ? `${t.items.length} markup` : ''].filter(Boolean).join(' · ');
   sb.innerHTML = `
     <button class="iconbtn" data-s="prev" title="Previous page">${icon('chevu')}</button>
-    <input class="pg" value="${t.viewer.cur + 1}"> <span class="muted">/ ${t.info.pages.length}</span>
+    <input class="pg" value="${t.viewer.cur + 1}" aria-label="Page"><span class="muted" style="padding:0 2px">of ${t.info.pages.length}</span>
     <button class="iconbtn" data-s="next" title="Next page">${icon('chevd')}</button>
-    <span class="grow"></span>
-    <span class="muted small">${t.info.encrypted ? '🔒 Protected · ' : ''}${t.info.signatures ? `✍ ${t.info.signatures} signature(s) · ` : ''}${t.items.length ? `${t.items.length} markup · ` : ''}</span>
+    <span class="sb-sep"></span>
     <button class="iconbtn" data-s="out" title="Zoom out">${icon('zoomout')}</button>
-    <span class="small zv" style="min-width:44px;text-align:center;cursor:pointer" title="Zoom presets">${Math.round(t.viewer.zoom * 100)}%</span>
+    <span class="zv" title="Zoom presets">${Math.round(t.viewer.zoom * 100)}%</span>
     <button class="iconbtn" data-s="in" title="Zoom in">${icon('zoomin')}</button>
+    <span class="sb-sep"></span>
     <button class="iconbtn" data-s="fitw" title="Fit width">${icon('fitw')}</button>
-    <button class="iconbtn" data-s="fitp" title="Fit page">${icon('fitp')}</button>`;
+    <button class="iconbtn" data-s="fitp" title="Fit page">${icon('fitp')}</button>
+    ${info ? `<span class="sb-sep"></span><span class="sb-info">${esc(info)}</span>` : ''}`;
   $('.pg', sb).onchange = (e) => t.viewer.goto(+e.target.value - 1);
   sb.onclick = (e) => {
     const s = e.target.closest('[data-s]')?.dataset.s;
@@ -437,6 +443,7 @@ function buildSidebar(t) {
 }
 function toggleSidebar() {
   settings.showSidebar = !settings.showSidebar;
+  document.body.classList.toggle('no-sidebar', !settings.showSidebar);
   for (const t of app.tabs) t.sidebar.classList.toggle('hidden-panel', !settings.showSidebar);
   app.active?.viewer.layout();
 }
@@ -576,7 +583,7 @@ function buildTab(t) {
   };
   setTimeout(once, 600);
   setTool(t, t.info.has_form ? 'fill' : 'hand', true);
-  requestAnimationFrame(() => t.viewer.applyFit(bridge.isMobile ? 'width' : t.info.pages[0]?.w > t.info.pages[0]?.h ? 'width' : 'width'));
+  requestAnimationFrame(() => t.viewer.applyFit('auto'));
   sidebarRefresh(t);
 }
 
@@ -718,7 +725,7 @@ function showHome() {
     ['Protect', 'lock', '#dc2626', () => tools.pickThen((t) => tools.protect(t))],
     ['Unlock', 'unlock', '#ea580c', () => tools.pickThen((t) => tools.removeSecurity(t))],
     ['Sign', 'signature', '#2563eb', () => tools.pickThen((t) => sign.chooseSignature(t, 'signature'))],
-    ['Redact', 'redact', '#111827', () => tools.pickThen((t) => tools.searchRedact(t))],
+    ['Redact', 'redact', '#475569', () => tools.pickThen((t) => tools.searchRedact(t))],
     ['OCR', 'ocr', '#0891b2', () => tools.pickThen((t) => tools.ocr(t))],
     ['Images → PDF', 'image', '#ca8a04', () => tools.imagesToPdf()],
     ['PDF → Images', 'download', '#65a30d', () => tools.pickThen((t) => tools.toImages(t))],
@@ -730,19 +737,23 @@ function showHome() {
     ['Verify signature', 'verify', '#16a34a', () => tools.pickThen((t) => sign.verifyPanel(t))],
   ];
   const isAndroid = bridge.platform === 'android';
+  const hr = new Date().getHours();
+  const greet = hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
+  const first = (settings.author || '').trim().split(/\s+/)[0];
   home.innerHTML = `
+    <div class="home-head"><h1>${greet}${first ? `, ${esc(first)}` : ''}</h1><p>Open a PDF to view, edit, sign or protect it — everything stays on this ${isAndroid ? 'phone' : 'computer'}.</p></div>
     <div class="hero">
-      <div class="card" data-h="open"><div class="ic">${icon('open')}</div><div><b>Open PDF</b><span class="small muted">From this ${isAndroid ? 'phone' : 'computer'}</span></div></div>
+      <div class="card accent" data-h="open"><div class="ic">${icon('open')}</div><div><b>Open PDF</b><span class="small muted">From this ${isAndroid ? 'phone' : 'computer'}</span></div></div>
       <div class="card" data-h="scan"><div class="ic">${icon(isAndroid ? 'camera' : 'scanner')}</div><div><b>Scan document</b><span class="small muted">${isAndroid ? 'Camera with edge detection' : 'Flatbed / feeder scanner'}</span></div></div>
       <div class="card" data-h="create"><div class="ic">${icon('pageplus')}</div><div><b>Create PDF</b><span class="small muted">Blank, images or Office files</span></div></div>
       <div class="card" data-h="drive"><div class="ic">${icon('drive')}</div><div><b>Google Drive</b><span class="small muted">Your personal cloud</span></div></div>
     </div>
-    <h2>Tools</h2><div class="toolgrid"></div>
-    <div class="row"><h2 class="grow">Recent files</h2>${recents().length ? '<button class="btn sm ghost" data-h="clear">Clear</button>' : ''}</div>
+    <div class="section-head"><h2 class="grow">Tools</h2></div><div class="toolgrid"></div>
+    <div class="section-head"><h2 class="grow">Recent files</h2>${recents().length ? '<button class="btn sm ghost" data-h="clear">Clear list</button>' : ''}</div>
     <div class="recent"></div>`;
   const grid = $('.toolgrid', home);
   for (const [label, ic, col, fn] of toolsList) {
-    const e = h(`<div class="tool"><div class="ic" style="background:${col}">${icon(ic)}</div><span>${label}</span></div>`);
+    const e = h(`<div class="tool"><div class="ic" style="--c:${col}">${icon(ic)}</div><span>${label}</span></div>`);
     e.onclick = () => Promise.resolve(fn()).catch(toastErr);
     grid.appendChild(e);
   }
@@ -990,6 +1001,7 @@ organizer.init(app);
 drive.init(app);
 
 // ===================================================================== start
+document.body.classList.toggle('no-sidebar', !settings.showSidebar);
 showHome();
 (async () => {
   try {

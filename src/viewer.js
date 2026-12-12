@@ -134,7 +134,9 @@ export class Viewer {
     const vh = this.el.clientHeight - MARGIN * 2;
     const p = this.pages[this.cur] || this.pages[0];
     if (!p) return;
-    const z = mode === 'page' ? Math.min(vw / p.w, vh / p.h) : vw / Math.max(...this.pages.map((q) => q.w));
+    let z = mode === 'page' ? Math.min(vw / p.w, vh / p.h) : vw / Math.max(...this.pages.map((q) => q.w));
+    // 'auto' = fit width, but never larger than 150% on wide desktop screens (comfortable reading size)
+    if (mode === 'auto') z = Math.min(z, bridge.isMobile ? 8 : 1.5);
     this.zoom = Math.min(8, Math.max(0.1, z));
     this.layout();
     this.goto(this.cur, false);

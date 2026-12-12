@@ -211,7 +211,7 @@ export async function chooseSignature(t, kind = 'signature') {
     let chosen = null;
     const close = () => document.querySelector('.backdrop .x')?.click();
     for (const s of saved) {
-      const it = h(`<div class="sig-item"><img src="${s.data}" alt=""><button class="iconbtn rm" title="Delete">${icon('trash')}</button></div>`);
+      const it = h(`<div class="sig-item" title="Use this ${kind}"><img src="${s.data}" alt=""><button class="iconbtn rm" title="Delete">${icon('trash')}</button></div>`);
       it.onclick = (e) => {
         if (e.target.closest('.rm')) {
           deleteSignature(s.id);
@@ -223,9 +223,17 @@ export async function chooseSignature(t, kind = 'signature') {
       };
       list.appendChild(it);
     }
-    const r = await modal({ title: kind === 'initials' ? 'Your initials' : 'Your signatures', body, buttons: [{ label: 'Cancel', value: null }, { label: `New ${kind}…`, value: 'new' }] });
+    let wantNew = false;
+    const add = h(`<div class="sig-item add">${icon('plus')}<span>New ${kind}</span></div>`);
+    add.onclick = () => {
+      wantNew = true;
+      close();
+    };
+    list.appendChild(add);
+    body.insertBefore(h(`<div class="small muted">Choose ${kind === 'initials' ? 'your initials' : 'a signature'}, then click on the page where it should go.</div>`), list);
+    await modal({ title: kind === 'initials' ? 'Your initials' : 'Your signatures', body, buttons: [] });
     if (chosen) sig = chosen;
-    else if (r === 'new') sig = await createSignature(kind);
+    else if (wantNew) sig = await createSignature(kind);
   } else sig = await createSignature(kind);
   if (!sig) return;
   const targetW = kind === 'initials' ? 50 : 150;
