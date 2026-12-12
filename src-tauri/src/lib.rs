@@ -289,7 +289,6 @@ fn pdf_args(args: &[String]) -> Vec<FileRef> {
         .collect()
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// HTTP client the engine uses to reach a timestamp server (RFC 3161). Only the hash of the
 /// signature is sent; the document never leaves the device.
 struct TsaHttp;
@@ -313,6 +312,7 @@ impl chillpdf_core::sign::HttpPost for TsaHttp {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
