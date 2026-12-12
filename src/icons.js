@@ -101,6 +101,18 @@ const P = {
   palette: 'M12 3a9 9 0 0 0 0 18c1.1 0 1.5-.8 1.5-1.5 0-1-1-1.3-1-2.3 0-.8.7-1.2 1.5-1.2H16a5 5 0 0 0 5-5c0-4.4-4-8-9-8zM7.5 12h.01M10 8h.01M15 8h.01',
   bold: 'M7 4h6a4 4 0 0 1 0 8H7zM7 12h7a4 4 0 0 1 0 8H7z',
   italic: 'M19 4h-9M14 20H5M15 4L9 20',
+  book: 'M2 5.5A1.5 1.5 0 0 1 3.5 4H9a3 3 0 0 1 3 3v13a2.5 2.5 0 0 0-2.5-2.5H3.5A1.5 1.5 0 0 1 2 16zM22 5.5A1.5 1.5 0 0 0 20.5 4H15a3 3 0 0 0-3 3v13a2.5 2.5 0 0 1 2.5-2.5h6a1.5 1.5 0 0 0 1.5-1.5z',
+  readmode: 'M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M8 9h8M8 12h8M8 15h5',
+  present: 'M3 4h18M4 4v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V4M12 15v4M8 21l4-2 4 2M10 8l4 2-4 2z',
+  continuous: 'M7 2h10v8H7zM7 14h10v8H7z',
+  twopage: 'M2 5h9v14H2zM13 5h9v14h-9z',
+  twocont: 'M2 2h9v8H2zM13 2h9v8h-9zM2 14h9v8H2zM13 14h9v8h-9z',
+  cover: 'M8 3h8v18H8zM3 7v10M21 7v10',
+  grid: 'M3 3h18v18H3zM3 9h18M3 15h18M9 3v18M15 3v18',
+  distance: 'M4 20L20 4M3 17l4 4M17 3l4 4M9 13l2 2M13 9l2 2',
+  perimeter: 'M4 18l5-12 7 4 4 8M4 18h.01M9 6h.01M16 10h.01M20 18h.01',
+  area: 'M5 19l2-13 11 2 2 9zM9 14h.01M13 11h.01M15 15h.01',
+  scale: 'M3 17h18M5 17v-4M9 17v-2M13 17v-4M17 17v-2M21 17v-4M8 9l4-4 4 4',
 };
 
 export function icon(name, cls = '') {

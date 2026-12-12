@@ -4,6 +4,7 @@
 import { h, esc, uid, modal, toast } from './ui.js';
 import { icon } from './icons.js';
 import { settings } from './store.js';
+import { measureLabel } from './view.js';
 
 const SVGNS = 'http://www.w3.org/2000/svg';
 export const COLORS = ['#ffeb3b', '#ff9800', '#f44336', '#e91e63', '#9c27b0', '#3f51b5', '#2196f3', '#00bcd4', '#4caf50', '#8bc34a', '#000000', '#607d8b', '#ffffff'];
@@ -25,10 +26,14 @@ export const TOOL_DEFAULTS = {
   symbol: { color: '#111111' },
   whiteout: { fill: '#ffffff' },
   redact: {},
+  'measure-distance': { color: '#e11d48', width: 1.2 },
+  'measure-perimeter': { color: '#7c3aed', width: 1.2 },
+  'measure-area': { color: '#0284c7', width: 1.2 },
   'redact-text': {},
 };
 const MARKUP = new Set(['highlight', 'underline', 'strikeout', 'squiggly', 'redact-text']);
-const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact']);
+const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact', 'measure-distance']);
+const POLY_TOOLS = new Set(['measure-perimeter', 'measure-area']);
 const CSS_FONT = (fam) => {
   const f = (fam || '').toLowerCase();
   if (f.includes('times') || f.includes('serif') && !f.includes('sans')) return "'Times New Roman', 'Liberation Serif', serif";
@@ -246,6 +251,37 @@ export class Overlay {
         }
         break;
       }
+      case 'measure': {
+        const pts = it.points || [];
+        if (pts.length < 2) break;
+        const w = it.width || 1.2;
+        const area = it.kind === 'area';
+        const d = pts.map((q, k) => `${k ? 'L' : 'M'}${q[0]} ${q[1]}`).join(' ') + (area ? ' Z' : '');
+        el('path', { d, fill: area ? c : 'none', 'fill-opacity': area ? 0.06 : 0, stroke: 'transparent', 'stroke-width': 10 }, g);
+        el('path', { d, fill: area ? c : 'none', 'fill-opacity': area ? 0.12 : 0, stroke: c, 'stroke-width': w, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, g);
+        if (it.kind === 'distance') {
+          const [a, b] = pts;
+          const ang = Math.atan2(b[1] - a[1], b[0] - a[0]) + Math.PI / 2;
+          for (const q of [a, b]) el('line', { x1: q[0] - 5 * Math.cos(ang), y1: q[1] - 5 * Math.sin(ang), x2: q[0] + 5 * Math.cos(ang), y2: q[1] + 5 * Math.sin(ang), stroke: c, 'stroke-width': w }, g);
+        } else for (const q of pts) el('circle', { cx: q[0], cy: q[1], r: 1.6, fill: c }, g);
+        const lbl = it.label || measureLabel(it);
+        let lx;
+        let ly;
+        if (area) {
+          lx = pts.reduce((s, q) => s + q[0], 0) / pts.length;
+          ly = pts.reduce((s, q) => s + q[1], 0) / pts.length;
+        } else {
+          const k = Math.floor((pts.length - 1) / 2);
+          lx = (pts[k][0] + pts[k + 1][0]) / 2;
+          ly = (pts[k][1] + pts[k + 1][1]) / 2 - 8;
+        }
+        const fs = 8;
+        const tw = measureText(lbl, fs, 'Helvetica', true) + 8;
+        el('rect', { x: lx - tw / 2, y: ly - fs * 0.85, width: tw, height: fs * 1.55, rx: 2.5, fill: '#ffffff', stroke: c, 'stroke-width': 0.8 }, g);
+        const tx = el('text', { x: lx, y: ly + fs * 0.32, fill: c, 'font-family': 'Helvetica, Arial, sans-serif', 'font-weight': 700, 'font-size': fs, 'text-anchor': 'middle' }, g);
+        tx.textContent = lbl;
+        break;
+      }
       case 'freetext':
       case 'text':
       case 'date': {
@@ -327,7 +363,7 @@ export class Overlay {
       ])
         el('circle', { cx: hx, cy: hy, r, fill: '#fff', stroke: '#2563eb', 'stroke-width': 2 / z, class: 'it hd', 'data-handle': name, style: 'cursor:nwse-resize' }, g);
     }
-    if (it.type === 'line' || it.type === 'arrow') {
+    if (it.type === 'line' || it.type === 'arrow' || it.type === 'measure') {
       const r = 6 / z;
       it.points.forEach((pt, k) => el('circle', { cx: pt[0], cy: pt[1], r, fill: '#fff', stroke: '#2563eb', 'stroke-width': 2 / z, class: 'it hd', 'data-handle': `p${k}`, style: 'cursor:move' }, g));
     }
@@ -724,6 +760,10 @@ export class Overlay {
       e.preventDefault();
       this.deselect();
       const props = { ...(TOOL_DEFAULTS[tool] || {}), ...(this.tab.toolProps[tool] || {}) };
+      if (POLY_TOOLS.has(tool)) {
+        this.polyClick(pt, tool, props, e.detail);
+        return;
+      }
       if (MARKUP.has(tool)) {
         const a = await this.charAt(pt.page, pt.x, pt.y);
         drag = { kind: 'markup', page: pt.page, a, b: a, props, tool };
@@ -740,6 +780,11 @@ export class Overlay {
       drag.preview = null;
     });
     v.el.addEventListener('pointermove', async (e) => {
+      if (!drag && this.poly) {
+        const pt = v.pointAt(e, v.pages[this.poly.page].el);
+        if (pt) this.previewPoly([pt.x, pt.y]);
+        return;
+      }
       if (!drag) return;
       const pageEl = drag.pageEl || v.pages[drag.it?.page]?.el;
       const pt = v.pointAt(e, pageEl);
@@ -812,6 +857,7 @@ export class Overlay {
       drag = null;
       d.preview?.remove();
       if (d.kind === 'move' || d.kind === 'resize') {
+        if (d.it.type === 'measure') d.it.label = measureLabel(d.it);
         if (d.moved) {
           this.tab.pushHistory({ type: 'overlay', before: d.before, after: this.snapshot() });
           this.tab.setDirty(true);
@@ -842,8 +888,9 @@ export class Overlay {
         it.id = uid();
         it.author = settings.author;
         it.created = pdfDate();
+        if (it.type === 'measure') it.label = measureLabel(it);
         this.change(() => this.items.push(it));
-        if (d.tool !== 'redact' && d.tool !== 'whiteout' && !this.tab.stickyTool) this.app.setTool(this.tab, 'select', true);
+        if (!['redact', 'whiteout', 'measure-distance'].includes(d.tool) && !this.tab.stickyTool) this.app.setTool(this.tab, 'select', true);
         this.select(it);
       } else if (d.kind === 'markup') {
         const { quads, text } = await this.quadsBetween(d.page, d.a, d.b);
@@ -869,12 +916,59 @@ export class Overlay {
         this.change(() => this.translate(this.sel, dx, dy));
         this.positionCtx();
       }
-      if (e.key === 'Escape') this.deselect();
+      if (e.key === 'Escape') {
+        if (this.poly) this.cancelPoly();
+        this.deselect();
+      }
+      if (e.key === 'Enter' && this.poly) this.finishPoly();
     });
+  }
+
+  // ---------------------------------------------------------------- click-to-add-vertex tools (perimeter / area)
+  polyClick(pt, tool, props, clicks) {
+    const z = this.viewer.zoom;
+    if (!this.poly || this.poly.page !== pt.page || this.poly.tool !== tool) {
+      this.cancelPoly();
+      this.poly = { page: pt.page, tool, props, pts: [[pt.x, pt.y]] };
+      this.previewPoly([pt.x, pt.y]);
+      return;
+    }
+    const pts = this.poly.pts;
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (clicks >= 2 || (tool === 'measure-area' && pts.length >= 3 && Math.hypot(pt.x - first[0], pt.y - first[1]) * z < 9)) return this.finishPoly();
+    if (Math.hypot(pt.x - last[0], pt.y - last[1]) * z > 2) pts.push([pt.x, pt.y]);
+    this.previewPoly([pt.x, pt.y]);
+  }
+  previewPoly(cursor) {
+    const P = this.poly;
+    if (!P) return;
+    const svg = this.viewer.pages[P.page].layers.querySelector('svg.overlay');
+    P.preview?.remove();
+    const pts = cursor ? [...P.pts, cursor] : P.pts;
+    if (pts.length < 2) return;
+    P.preview = this.drawItem(svg, { type: 'measure', kind: P.tool === 'measure-area' ? 'area' : 'perimeter', points: pts, color: P.props.color, width: P.props.width }, true);
+  }
+  finishPoly() {
+    const P = this.poly;
+    if (!P) return;
+    P.preview?.remove();
+    this.poly = null;
+    const kind = P.tool === 'measure-area' ? 'area' : 'perimeter';
+    if (P.pts.length < (kind === 'area' ? 3 : 2)) return toast(kind === 'area' ? 'Click at least 3 points' : 'Click at least 2 points');
+    const it = { id: uid(), type: 'measure', kind, page: P.page, points: P.pts, color: P.props.color, width: P.props.width, author: settings.author, created: pdfDate() };
+    it.label = measureLabel(it);
+    this.change(() => this.items.push(it));
+    this.select(it);
+  }
+  cancelPoly() {
+    this.poly?.preview?.remove();
+    this.poly = null;
   }
 
   shapeItem(d) {
     const { start, cur, props, tool } = d;
+    if (tool === 'measure-distance') return { type: 'measure', kind: 'distance', page: d.page, points: [[start.x, start.y], [cur.x, cur.y]], color: props.color, width: props.width };
     if (tool === 'line' || tool === 'arrow') return { type: tool, page: d.page, points: [[start.x, start.y], [cur.x, cur.y]], color: props.color, width: props.width, opacity: props.opacity };
     const rect = { x: Math.min(start.x, cur.x), y: Math.min(start.y, cur.y), w: Math.abs(cur.x - start.x), h: Math.abs(cur.y - start.y) };
     if (tool === 'whiteout') return { type: 'whiteout', page: d.page, rect, fill: props.fill || '#ffffff' };

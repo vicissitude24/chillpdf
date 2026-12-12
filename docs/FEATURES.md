@@ -13,6 +13,11 @@ Legend: ✅ implemented and tested in this build · 🟡 implemented, needs test
 | Capability | Acrobat / PDFelement | ChillPDF v1 |
 |---|---|---|
 | Fast viewing, zoom, search, bookmarks, thumbnails, night mode | ✓ | ✅ |
+| Page display: single, continuous, two-page, two-page scroll, cover page | ✓ | ✅ |
+| Rulers (in/cm/mm/pt, cursor tracking) and grid | ✓ | ✅ |
+| Read mode (full screen) and presentation mode | ✓ | ✅ |
+| Reader view: reflowed text, adjustable size, serif/sans, light/sepia/dark, read aloud | ✓ (Liquid Mode) | ✅ |
+| Measure distance / perimeter / area with custom scale | ✓ | ✅ (saved as standard dimension annotations) |
 | Text markup, drawing, shapes, notes, stamps | ✓ | ✅ (standard PDF annotations, re-editable) |
 | Edit existing text in place (same font) | ✓ | ✅ line-level, keeps the embedded font. Uses the system font or a metric-compatible one when glyphs are missing |
 | Paragraph reflow while editing (text flows to next line) | ✓ | ⛔ v1 edits line by line. Re-wrapping a whole paragraph is planned for a later version |

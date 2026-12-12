@@ -15,6 +15,7 @@ import * as tools from './tools.js';
 import * as sign from './sign.js';
 import * as organizer from './organizer.js';
 import * as drive from './drive.js';
+import * as view from './view.js';
 
 applyTheme();
 const app = {
@@ -161,7 +162,7 @@ const RIBBONS = [
       { k: 'fitw', label: 'Fit width', icon: 'fitw', act: (t) => t.viewer.applyFit('width') },
       { k: 'fitp', label: 'Fit page', icon: 'fitp', act: (t) => t.viewer.applyFit('page') },
       '|',
-      { k: 'night', label: 'Night', icon: 'moon', act: (t) => t.viewer.setNight(!t.viewer.night) },
+      { k: 'readmode', label: 'Read mode', icon: 'readmode', act: (t) => view.readMode(t) },
       { k: 'speak', label: 'Read aloud', icon: 'speak', act: (t) => tools.readAloud(t) },
       { k: 'sidebar', label: 'Panel', icon: 'sidebar', desktop: true, act: () => toggleSidebar() },
       '|',
@@ -169,6 +170,30 @@ const RIBBONS = [
       { k: 'share', label: 'Share', icon: 'share', act: (t) => tools.shareDoc(t) },
       { k: 'drive-save', label: 'Save to Drive', icon: 'drive', act: (t) => drive.saveToDrive(t) },
       { k: 'props', label: 'Properties', icon: 'info', act: (t) => tools.properties(t) },
+    ],
+  },
+  {
+    key: 'view',
+    label: 'View',
+    mobile: null, // on phones these tools appear in the "View" strip
+    mobileIcon: 'book',
+    items: [
+      { k: 'read', label: 'Read mode', icon: 'readmode', act: (t) => view.readMode(t) },
+      { k: 'reader', label: 'Reader view', icon: 'book', act: (t) => view.readerView(t) },
+      { k: 'present', label: 'Present', icon: 'present', desktop: true, act: (t) => view.presentation(t) },
+      '|',
+      { k: 'single', label: 'Single page', icon: 'single', on: (t) => t.viewer.mode === 'single', act: (t) => view.setLayout(t, 'single') },
+      { k: 'cont', label: 'Continuous', icon: 'continuous', on: (t) => t.viewer.mode === 'continuous', act: (t) => view.setLayout(t, 'continuous') },
+      { k: 'two', label: 'Two pages', icon: 'twopage', on: (t) => t.viewer.mode === 'two', act: (t) => view.setLayout(t, 'two') },
+      { k: 'twocont', label: 'Two-page scroll', icon: 'twocont', on: (t) => t.viewer.mode === 'two-cont', act: (t) => view.setLayout(t, 'two-cont') },
+      { k: 'cover', label: 'Cover page', icon: 'cover', on: (t) => t.viewer.cover, act: (t) => view.toggleCover(t) },
+      '|',
+      { k: 'rulers', label: 'Rulers', icon: 'ruler', desktop: true, on: (t) => !!t.viewer.rulers, act: (t, b) => view.rulersMenu(t, b) },
+      { k: 'grid', label: 'Grid', icon: 'grid', on: (t) => t.viewer.grid > 0, act: (t, b) => view.gridMenu(t, b) },
+      '|',
+      { k: 'night', label: 'Night', icon: 'moon', on: (t) => t.viewer.night, act: (t) => (t.viewer.setNight(!t.viewer.night), app.refreshChrome()) },
+      { k: 'fitw2', label: 'Fit width', icon: 'fitw', desktop: true, act: (t) => t.viewer.applyFit('width') },
+      { k: 'fitp2', label: 'Fit page', icon: 'fitp', desktop: true, act: (t) => t.viewer.applyFit('page') },
     ],
   },
   {
@@ -194,6 +219,11 @@ const RIBBONS = [
       { k: 'note', label: 'Note', icon: 'note', tool: 'note' },
       { k: 'stamp', label: 'Stamp', icon: 'stamp', act: (t) => tools.chooseStamp(t) },
       { k: 'eraser', label: 'Eraser', icon: 'eraser', tool: 'eraser' },
+      '|',
+      { k: 'mdist', label: 'Distance', icon: 'distance', tool: 'measure-distance' },
+      { k: 'mper', label: 'Perimeter', icon: 'perimeter', tool: 'measure-perimeter' },
+      { k: 'marea', label: 'Area', icon: 'area', tool: 'measure-area' },
+      { k: 'mscale', label: 'Scale', icon: 'scale', act: () => view.scaleDialog() },
       '|',
       { k: 'colour', label: 'Colour', icon: 'palette', act: (t, b) => tools.toolColor(t, b) },
       { k: 'comments', label: 'Comments', icon: 'comment', act: (t) => showSidebarTab('comments') },
@@ -331,6 +361,7 @@ function renderRibbon() {
   const rt = $('.ribbon-tabs');
   rt.innerHTML = '';
   for (const r of RIBBONS) {
+    if (bridge.isMobile && r.mobile === null) continue;
     const b = h(`<button class="ribbon-tab ${t.ribbon === r.key ? 'on' : ''}">${r.label}</button>`);
     b.onclick = () => switchRibbon(t, r.key);
     rt.appendChild(b);
@@ -348,26 +379,36 @@ function renderRibbon() {
       body.appendChild(group);
       continue;
     }
-    const mk = () => {
-      const b = h(`<button class="rb ${it.tool && t.tool === it.tool ? 'on' : ''}" title="${esc(it.label)}">${icon(it.icon)}<span>${esc(it.label)}</span></button>`);
-      b.onclick = () => (it.tool ? setTool(t, it.tool) : Promise.resolve(it.act(t, b)).catch(toastErr));
-      return b;
-    };
-    group.appendChild(mk());
-    if (!it.desktop) strip.appendChild(mk());
+    group.appendChild(mkTool(t, it));
+  }
+  // phones: the View strip also carries the page-display tools
+  const stripItems = bridge.isMobile && def.key === 'home' ? [...def.items, ...RIBBONS.find((r) => r.key === 'view').items] : def.items;
+  const seen = new Set();
+  for (const it of stripItems) {
+    if (it === '|' || it.desktop || seen.has(it.label)) continue;
+    seen.add(it.label);
+    strip.appendChild(mkTool(t, it));
   }
   const modes = $('.bottombar .modes');
   modes.innerHTML = '';
   for (const r of RIBBONS) {
+    if (r.mobile === null) continue;
     const b = h(`<button class="${t.ribbon === r.key ? 'on' : ''}">${icon(r.mobileIcon)}<span>${r.mobile}</span></button>`);
     b.onclick = () => switchRibbon(t, r.key);
     modes.appendChild(b);
   }
 }
 
+function mkTool(t, it) {
+  const on = it.tool ? t.tool === it.tool : !!it.on?.(t);
+  const b = h(`<button class="rb ${on ? 'on' : ''}" title="${esc(it.label)}">${icon(it.icon)}<span>${esc(it.label)}</span></button>`);
+  b.onclick = () => (it.tool ? setTool(t, it.tool) : Promise.resolve(it.act(t, b)).catch(toastErr));
+  return b;
+}
+
 function switchRibbon(t, key) {
   t.ribbon = key;
-  const defaults = { home: 'hand', comment: 'select', edit: 'edit', sign: t.info.has_form ? 'fill' : 'select', pages: t.tool, protect: 'select', convert: t.tool };
+  const defaults = { home: 'hand', view: 'hand', comment: 'select', edit: 'edit', sign: t.info.has_form ? 'fill' : 'select', pages: t.tool, protect: 'select', convert: t.tool };
   if (key === 'pages' && bridge.isMobile) {
     renderRibbon();
     return organizer.open(t, app);
@@ -376,6 +417,7 @@ function switchRibbon(t, key) {
 }
 
 function setTool(t, tool, quiet) {
+  if (t.overlay?.poly && tool !== t.tool) t.overlay.cancelPoly();
   t.tool = tool;
   t.mode = { blocksText: TEXT_BLOCKING.has(tool), blocksLinks: tool !== 'hand' && tool !== 'select' };
   t.viewer.setTextSelectable(!TEXT_BLOCKING.has(tool));
@@ -386,7 +428,7 @@ function setTool(t, tool, quiet) {
   for (const p of t.viewer.pages) p.layers.querySelector('svg.overlay')?.classList.toggle('drawing', t.overlay.isDrawingTool());
   t.viewer.el.style.cursor = tool === 'hand' ? 'grab' : '';
   if (!quiet) {
-    const hints = { highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
+    const hints = { 'measure-distance': 'Drag to measure a distance', 'measure-perimeter': 'Click each point; double-click or press Enter to finish', 'measure-area': 'Click each corner; click the first point, double-click or press Enter to finish', highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
     if (hints[tool]) toast(hints[tool], '', 2200);
   }
   renderRibbon();
@@ -413,8 +455,8 @@ function renderStatus() {
   $('.pg', sb).onchange = (e) => t.viewer.goto(+e.target.value - 1);
   sb.onclick = (e) => {
     const s = e.target.closest('[data-s]')?.dataset.s;
-    if (s === 'prev') t.viewer.goto(t.viewer.cur - 1);
-    if (s === 'next') t.viewer.goto(t.viewer.cur + 1);
+    if (s === 'prev') t.viewer.prev();
+    if (s === 'next') t.viewer.next();
     if (s === 'in') t.viewer.zoomBy(1.2);
     if (s === 'out') t.viewer.zoomBy(1 / 1.2);
     if (s === 'fitw') t.viewer.applyFit('width');
@@ -583,6 +625,7 @@ function buildTab(t) {
   };
   setTimeout(once, 600);
   setTool(t, t.info.has_form ? 'fill' : 'hand', true);
+  if (settings.rulerUnit && !bridge.isMobile) setTimeout(() => view.setRulers(t, settings.rulerUnit), 50);
   requestAnimationFrame(() => t.viewer.applyFit('auto'));
   sidebarRefresh(t);
 }
@@ -939,8 +982,8 @@ document.addEventListener('keydown', (e) => {
     t.viewer.applyFit('width');
   }
   if (!mod) {
-    if (e.key === 'PageDown') t.viewer.goto(t.viewer.cur + 1);
-    if (e.key === 'PageUp') t.viewer.goto(t.viewer.cur - 1);
+    if (e.key === 'PageDown') t.viewer.next();
+    if (e.key === 'PageUp') t.viewer.prev();
     if (e.key === 'Home' && !t.overlay.sel) t.viewer.goto(0);
     if (e.key === 'End' && !t.overlay.sel) t.viewer.goto(t.info.pages.length - 1);
     if ((e.key === 'Delete' || e.key === 'Backspace') && t.edit.active) t.edit.deleteSelected();
@@ -996,6 +1039,7 @@ app.refreshChrome = refreshChrome;
 app.closeTab = closeTab;
 app.activate = activate;
 tools.init(app);
+view.init(app);
 sign.init(app);
 organizer.init(app);
 drive.init(app);

@@ -462,6 +462,77 @@ fn build_annot(ctx: &mut Ctx, item: &Value, m: &Mat, page_ref: ObjectId, author:
             d.set("DR", dictionary! { "Font" => dictionary! { "Helv" => fid } });
             bbox = user_rect(&r);
         }
+        "measure" => {
+            let pts = item.get("points").and_then(|p| serde_json::from_value::<Vec<[f64; 2]>>(p.clone()).ok()).unwrap_or_default();
+            if pts.len() < 2 {
+                return Ok(None);
+            }
+            let mkind = s(item, "kind").unwrap_or_else(|| "distance".into());
+            let label = s(item, "label").unwrap_or_default();
+            let area = mkind == "area";
+            subtype = match mkind.as_str() {
+                "distance" => "Line",
+                "area" => "Polygon",
+                _ => "PolyLine",
+            };
+            let up: Vec<(f64, f64)> = pts.iter().map(|q| to_user(q[0], q[1])).collect();
+            let fid = ctx.font(true);
+            res.set("Font", dictionary! { "HelvB" => fid });
+            gs(&mut res, opacity, None);
+            ap.push_str(&format!("/G0 gs {} {} {} RG {} {} {} rg {} w 1 J 1 j\n", num(cr), num(cg), num(cb), num(cr), num(cg), num(cb), num(width)));
+            for (k, q) in up.iter().enumerate() {
+                ap.push_str(&format!("{} {} {} ", num(q.0), num(q.1), if k == 0 { "m" } else { "l" }));
+            }
+            ap.push_str(if area { "h S\n" } else { "S\n" });
+            if mkind == "distance" {
+                // end ticks (in view space, perpendicular to the line)
+                let (a, b) = (pts[0], pts[1]);
+                let ang = (b[1] - a[1]).atan2(b[0] - a[0]) + std::f64::consts::FRAC_PI_2;
+                for q in [a, b] {
+                    let p1 = to_user(q[0] - 5.0 * ang.cos(), q[1] - 5.0 * ang.sin());
+                    let p2 = to_user(q[0] + 5.0 * ang.cos(), q[1] + 5.0 * ang.sin());
+                    ap.push_str(&format!("{} {} m {} {} l S\n", num(p1.0), num(p1.1), num(p2.0), num(p2.1)));
+                }
+            }
+            // label box, upright on screen
+            let (lx, ly) = if area {
+                (pts.iter().map(|q| q[0]).sum::<f64>() / pts.len() as f64, pts.iter().map(|q| q[1]).sum::<f64>() / pts.len() as f64)
+            } else {
+                let k = (pts.len() - 1) / 2;
+                ((pts[k][0] + pts[k + 1][0]) / 2.0, (pts[k][1] + pts[k + 1][1]) / 2.0 - 8.0)
+            };
+            let fs = 8.0;
+            let lb = winansi(&label);
+            let tw = text_width(&lb, fs, true) + 8.0;
+            let lr = VRect { x: lx - tw / 2.0, y: ly - fs * 0.85, w: tw, h: fs * 1.55 };
+            ap.push_str(&format!(
+                "q\n{}1 1 1 rg {} {} {} RG 0.8 w 0 0 {} {} re B\nBT /HelvB {} Tf {} {} {} rg 1 0 0 1 4 {} Tm {} Tj ET\nQ\n",
+                cm_str(&local_cm(&lr)), num(cr), num(cg), num(cb), num(lr.w), num(lr.h), num(fs), num(cr), num(cg), num(cb), num(lr.h * 0.3), ps_string(&lb)
+            ));
+            let mut flat = Vec::new();
+            let mut ub = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+            for q in &up {
+                flat.push(q.0);
+                flat.push(q.1);
+                ub = [ub[0].min(q.0), ub[1].min(q.1), ub[2].max(q.0), ub[3].max(q.1)];
+            }
+            for (x, y) in [(lr.x, lr.y), (lr.x + lr.w, lr.y + lr.h)] {
+                let u = to_user(x, y);
+                ub = [ub[0].min(u.0), ub[1].min(u.1), ub[2].max(u.0), ub[3].max(u.1)];
+            }
+            if mkind == "distance" {
+                d.set("L", arr(&flat[..4]));
+                d.set("IT", Object::Name(b"LineDimension".to_vec()));
+                d.set("Cap", true);
+            } else {
+                d.set("Vertices", arr(&flat));
+                d.set("IT", Object::Name(if area { b"PolygonDimension".to_vec() } else { b"PolyLineDimension".to_vec() }));
+            }
+            d.set("BS", dictionary! { "W" => width as f32, "S" => "S" });
+            d.set("Contents", pdf_text(&label));
+            let pad = 8.0;
+            bbox = [ub[0] - pad, ub[1] - pad, ub[2] + pad, ub[3] + pad];
+        }
         "note" => {
             let Some(r) = rect(item, "rect") else { return Ok(None) };
             subtype = "Text";
@@ -568,7 +639,7 @@ fn build_annot(ctx: &mut Ctx, item: &Value, m: &Mat, page_ref: ObjectId, author:
     if let Some(id) = s(item, "id") {
         d.set("NM", Object::string_literal(id));
     }
-    if kind != "freetext" && kind != "note" && kind != "stamp" {
+    if kind != "freetext" && kind != "note" && kind != "stamp" && kind != "measure" {
         if let Some(c) = s(item, "contents").filter(|c| !c.is_empty()) {
             d.set("Contents", pdf_text(&c));
         }
@@ -584,7 +655,7 @@ fn build_annot(ctx: &mut Ctx, item: &Value, m: &Mat, page_ref: ObjectId, author:
 }
 
 pub fn is_annotation_kind(kind: &str) -> bool {
-    matches!(kind, "highlight" | "underline" | "strikeout" | "squiggly" | "ink" | "rect" | "ellipse" | "line" | "arrow" | "freetext" | "note" | "stamp")
+    matches!(kind, "highlight" | "underline" | "strikeout" | "squiggly" | "ink" | "rect" | "ellipse" | "line" | "arrow" | "freetext" | "note" | "stamp" | "measure")
 }
 
 /// Append annotations for `items` to `bytes` as an incremental update.
