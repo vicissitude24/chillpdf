@@ -63,7 +63,6 @@ pub trait ExternalSigner {
     fn list(&self) -> Result<Vec<DigitalId>>;
     /// DER certificates for `id`, signer first, then its issuers.
     fn chain(&self, id: &str) -> Result<Vec<Vec<u8>>>;
-    /// RSASSA-PKCS1-v1_5 signature with SHA-256 over `data`.
     /// RSA keys: RSASSA-PKCS1-v1_5 with SHA-256 over `data`.
     /// EC keys (P-256 / P-384): ECDSA with SHA-256 over `data`, DER encoded
     /// (see [`ecdsa_raw_to_der`] for stores that return the fixed-size r‖s form).
@@ -73,6 +72,8 @@ pub trait ExternalSigner {
 /// HTTP POST, supplied by the app shell (used for RFC 3161 timestamp requests).
 pub trait HttpPost {
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>>;
+    /// Plain download (certificate revocation lists, issuer certificates).
+    fn get(&self, url: &str) -> Result<Vec<u8>>;
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -114,6 +115,9 @@ pub struct SignOpts {
     /// RFC 3161 timestamp authority URL; the signature then carries a trusted time
     #[serde(default)]
     pub tsa: Option<String>,
+    /// long-term validation: embed the certificates' revocation status (OCSP / CRL)
+    #[serde(default)]
+    pub ltv: bool,
 }
 fn yes() -> bool {
     true
@@ -147,6 +151,17 @@ pub struct SigReport {
     pub timestamp_by: String,
     /// the timestamp belongs to this signature and the authority's own signature verifies
     pub timestamp_ok: bool,
+    /// revocation status of the signer's certificate from data embedded in the document:
+    /// "good", "revoked" or "unknown"; None when the document carries none
+    pub revocation: Option<String>,
+    /// "OCSP" or "CRL"
+    pub revocation_source: String,
+    /// when the authority made that statement (or, if revoked, when it was revoked)
+    pub revocation_time: String,
+    /// revocation information for the whole certificate chain is embedded (long-term validation)
+    pub ltv: bool,
+    /// the only additions after this signature are validation data (does not alter what was signed)
+    pub only_validation_added: bool,
     /// why the timestamp could not be confirmed
     pub timestamp_note: Option<String>,
 }
@@ -167,7 +182,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02X}", x)).collect()
 }
 
-fn cn_of(name: &Name) -> String {
+pub(crate) fn cn_of(name: &Name) -> String {
     for rdn in name.0.iter() {
         for atv in rdn.0.iter() {
             if atv.oid.to_string() == "2.5.4.3" {
@@ -476,6 +491,19 @@ pub fn sign_with(bytes: &[u8], chain: &[Certificate], raw: &dyn Fn(&[u8]) -> Res
     }
     let placeholder = if tsa.is_some() { SIG_PLACEHOLDER_BYTES_TS } else { SIG_PLACEHOLDER_BYTES };
     let leaf = chain[0].clone();
+    // Long-term validation: get the revocation information first, so that a problem shows
+    // up before the key (and a smart-card PIN) is used. Self-signed IDs have none to get.
+    let mut validation = crate::ltv::ValidationData::default();
+    let want_ltv = opts.ltv && !crate::ltv::self_issued(&leaf);
+    if want_ltv {
+        let http = http.ok_or_else(|| anyhow!("Long-term validation needs an internet connection, which is not available in this build"))?;
+        crate::ltv::collect(chain, http, &mut validation)?;
+        if let Some(url) = tsa {
+            // the timestamp authority's certificates need revocation information as well
+            let probe = request_timestamp(http, url, &Sha256::digest(b"ChillPDF long-term validation probe"))?;
+            crate::ltv::collect(&token_certs(&probe), http, &mut validation).map_err(|e| anyhow!("Timestamp server: {e}"))?;
+        }
+    }
     let signer_name = cn_of(&leaf.tbs_certificate.subject);
 
     let mut inc: IncrementalDocument = bytes.try_into().map_err(|e| anyhow!("Unable to parse PDF for signing: {e}"))?;
@@ -678,7 +706,34 @@ pub fn sign_with(bytes: &[u8], chain: &[Certificate], raw: &dyn Fn(&[u8]) -> Res
     }
     let hexsig: String = cms_der.iter().map(|b| format!("{:02x}", b)).collect();
     out[c_start + 1..c_start + 1 + hexsig.len()].copy_from_slice(hexsig.as_bytes());
+    if want_ltv {
+        if let Some(http) = http {
+            // certificates of the actual timestamp (normally the same as the probe's)
+            if let Some(token) = timestamp_token_of(&cms_der) {
+                let fresh: Vec<Certificate> = token_certs(&token).into_iter().filter(|c| c.to_der().map(|d| !validation.certs.contains(&d)).unwrap_or(false)).collect();
+                if !fresh.is_empty() {
+                    crate::ltv::collect(&fresh, http, &mut validation).map_err(|e| anyhow!("Timestamp server: {e}"))?;
+                }
+            }
+        }
+        let mut contents = cms_der.clone();
+        contents.resize(placeholder, 0);
+        out = crate::ltv::append_dss(&out, &validation, &contents)?;
+    }
     Ok(out)
+}
+
+/// Certificates carried inside a timestamp token.
+fn token_certs(token: &[u8]) -> Vec<Certificate> {
+    let Ok(sd) = ContentInfo::from_der(token).and_then(|ci| ci.content.decode_as::<SignedData>()) else { return Vec::new() };
+    sd.certificates.as_ref().map(|c| c.0.iter().filter_map(|cc| if let CertificateChoices::Certificate(c) = cc { Some(c.clone()) } else { None }).collect()).unwrap_or_default()
+}
+
+/// The timestamp token attached to a CMS signature, if any.
+fn timestamp_token_of(cms_der: &[u8]) -> Option<Vec<u8>> {
+    let sd: SignedData = ContentInfo::from_der(cms_der).ok()?.content.decode_as().ok()?;
+    let si = sd.signer_infos.0.iter().next()?;
+    si.unsigned_attrs.as_ref()?.iter().find(|a| a.oid == OID_TIMESTAMP_TOKEN)?.values.iter().next()?.to_der().ok()
 }
 
 fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -767,7 +822,7 @@ pub fn ecdsa_raw_to_der(rs: &[u8]) -> Result<Vec<u8>> {
 /// Check `sig` over `msg` with the public key in `spki_der`. `alg` is the signature
 /// algorithm OID; `digest_oid` is used when the algorithm does not name its hash.
 /// Ok(None) means: a type ChillPDF cannot check.
-fn verify_signature(spki_der: &[u8], alg: &str, digest_oid: &str, msg: &[u8], sig: &[u8]) -> Result<Option<bool>> {
+pub(crate) fn verify_signature(spki_der: &[u8], alg: &str, digest_oid: &str, msg: &[u8], sig: &[u8]) -> Result<Option<bool>> {
     const SHA1: &str = "1.3.14.3.2.26";
     const SHA256: &str = "2.16.840.1.101.3.4.2.1";
     const SHA384: &str = "2.16.840.1.101.3.4.2.2";
@@ -938,21 +993,16 @@ fn hash_by_oid(oid: &str, data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Ask a timestamp authority to countersign the signature value and store its token as
-/// the signature-time-stamp unsigned attribute. Only a hash of the signature is sent.
-fn add_timestamp(cms_der: &[u8], http: &dyn HttpPost, url: &str) -> Result<Vec<u8>> {
-    let ci = ContentInfo::from_der(cms_der)?;
-    let sd: SignedData = ci.content.decode_as()?;
-    let mut infos: Vec<cms::signed_data::SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
-    let si = infos.first_mut().ok_or_else(|| anyhow!("No signer"))?;
-    let imprint = Sha256::digest(si.signature.as_bytes());
+/// Ask a timestamp authority (RFC 3161) for a token over `imprint` (a SHA-256 hash) and
+/// check that the answer is about exactly that hash and this request.
+fn request_timestamp(http: &dyn HttpPost, url: &str, imprint: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 8];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
     nonce[0] = (nonce[0] & 0x7f) | 0x40; // positive, full length
 
     // TimeStampReq { version 1, messageImprint { sha256, hash }, nonce, certReq TRUE }
     let alg = der_seq(&[&der_tlv(0x06, OID_SHA256.as_bytes())[..], &[0x05, 0x00]].concat());
-    let mi = der_seq(&[alg, der_tlv(0x04, &imprint)].concat());
+    let mi = der_seq(&[alg, der_tlv(0x04, imprint)].concat());
     let req = der_seq(&[vec![0x02, 0x01, 0x01], mi, der_tlv(0x02, &nonce), vec![0x01, 0x01, 0xff]].concat());
 
     let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).to_string();
@@ -980,13 +1030,26 @@ fn add_timestamp(cms_der: &[u8], http: &dyn HttpPost, url: &str) -> Result<Vec<u
     let tsd: SignedData = tci.content.decode_as().map_err(|_| bad())?;
     let econtent = tsd.encap_content_info.econtent.as_ref().ok_or_else(bad)?;
     let tst = parse_tst_info(econtent.value()).map_err(|_| bad())?;
-    if tst.hash_oid != OID_SHA256.to_string() || tst.imprint != imprint.as_slice() {
+    if tst.hash_oid != OID_SHA256.to_string() || tst.imprint != imprint {
         bail!("{host} returned a timestamp for different data — not used");
     }
     if tst.nonce.as_deref().map(|n| n.iter().skip_while(|b| **b == 0).copied().collect::<Vec<u8>>()) != Some(nonce.to_vec()) {
         bail!("{host} returned a timestamp that does not match this request — not used");
     }
 
+    Ok(token.to_vec())
+}
+
+/// Ask a timestamp authority to countersign the signature value and store its token as
+/// the signature-time-stamp unsigned attribute. Only a hash of the signature is sent.
+fn add_timestamp(cms_der: &[u8], http: &dyn HttpPost, url: &str) -> Result<Vec<u8>> {
+    let ci = ContentInfo::from_der(cms_der)?;
+    let sd: SignedData = ci.content.decode_as()?;
+    let mut infos: Vec<cms::signed_data::SignerInfo> = sd.signer_infos.0.iter().cloned().collect();
+    let si = infos.first_mut().ok_or_else(|| anyhow!("No signer"))?;
+    let imprint = Sha256::digest(si.signature.as_bytes());
+    let token = request_timestamp(http, url, &imprint)?;
+    let token = &token[..];
     let attr = x509_cert::attr::Attribute { oid: OID_TIMESTAMP_TOKEN, values: SetOfVec::try_from(vec![der::Any::from_der(token)?])? };
     let mut unsigned: Vec<x509_cert::attr::Attribute> = si.unsigned_attrs.as_ref().map(|u| u.iter().cloned().collect()).unwrap_or_default();
     unsigned.push(attr);
@@ -1075,6 +1138,7 @@ fn der_seq(inner: &[u8]) -> Vec<u8> {
 pub fn verify(data_dir: &Path, bytes: &[u8]) -> Result<Vec<SigReport>> {
     let doc = lopdf::Document::load_mem(bytes).map_err(|e| anyhow!("Unable to parse PDF: {e}"))?;
     let own = list_ids(data_dir);
+    let dss = crate::ltv::read_dss(&doc);
     let mut out = Vec::new();
     for (_, obj) in doc.objects.iter() {
         let Ok(widget) = obj.as_dict() else { continue };
@@ -1096,6 +1160,7 @@ pub fn verify(data_dir: &Path, bytes: &[u8]) -> Result<Vec<SigReport>> {
             }
             rep.revision_length = br[2] + br[3];
             rep.covers_whole_file = br[2] + br[3] == bytes.len();
+            rep.only_validation_added = !rep.covers_whole_file && crate::ltv::only_validation_added(bytes, br[2] + br[3], &doc);
             let contents = v.get(b"Contents")?.as_str()?.to_vec();
             let ci = ContentInfo::from_der(trim_der(&contents)).context("Invalid CMS signature")?;
             let sd: SignedData = ci.content.decode_as()?;
@@ -1116,6 +1181,24 @@ pub fn verify(data_dir: &Path, bytes: &[u8]) -> Result<Vec<SigReport>> {
                 rep.timestamp_ok = ok;
                 rep.timestamp_note = note;
             }
+            // revocation status from validation data embedded in the document
+            let (verdict, complete) = crate::ltv::chain_status(cert, &certs, &dss);
+            if let Some(v) = verdict {
+                rep.revocation_source = v.source.to_string();
+                rep.revocation_time = match &v.status {
+                    crate::ltv::Status::Revoked(at) => at.clone(),
+                    _ => v.at.clone(),
+                };
+                rep.revocation = Some(
+                    match v.status {
+                        crate::ltv::Status::Good => "good",
+                        crate::ltv::Status::Revoked(_) => "revoked",
+                        crate::ltv::Status::Unknown => "unknown",
+                    }
+                    .to_string(),
+                );
+            }
+            rep.ltv = complete;
             let d = describe("", cert);
             rep.signer = if !d.name.is_empty() { d.name.clone() } else { txt(b"Name") };
             rep.email = d.email.clone();

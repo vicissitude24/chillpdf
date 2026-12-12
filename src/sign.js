@@ -422,14 +422,18 @@ export async function digitalSign(t, preset) {
   }
   const label = (d) => `${esc(d.name)}${d.email ? ` <${esc(d.email)}>` : ''} — ${d.self_signed ? 'self-signed' : esc(d.issuer)}`;
   const idOptions = sys.ids.length
-    ? `${ids.length ? `<optgroup label="ChillPDF Digital IDs">${ids.map((d) => `<option value="p12:${d.id}">${label(d)}</option>`).join('')}</optgroup>` : ''}<optgroup label="Windows certificates and smart cards">${sys.ids.map((d) => `<option value="sys:${d.id}">${label(d)}</option>`).join('')}</optgroup>`
-    : ids.map((d) => `<option value="p12:${d.id}">${label(d)}</option>`).join('');
+    ? `${ids.length ? `<optgroup label="ChillPDF Digital IDs">${ids.map((d) => `<option value="p12:${d.id}" data-self="${d.self_signed ? 1 : ''}">${label(d)}</option>`).join('')}</optgroup>` : ''}<optgroup label="Windows certificates and smart cards">${sys.ids.map((d) => `<option value="sys:${d.id}" data-self="${d.self_signed ? 1 : ''}">${label(d)}</option>`).join('')}</optgroup>`
+    : ids.map((d) => `<option value="p12:${d.id}" data-self="${d.self_signed ? 1 : ''}">${label(d)}</option>`).join('');
   const lastId = settings.signLastId;
   const stampBlock = canStamp
     ? `<div class="small" style="font-weight:600">Trusted time</div>
     <label class="check small"><input type="checkbox" name="stamp" ${settings.tsaOn ? 'checked' : ''}> Add a timestamp from a timestamp server</label>
     <label class="field ts-url" ${settings.tsaOn ? '' : 'hidden'}><span>Timestamp server address</span><input name="tsa" list="tsa-servers" value="${esc(settings.tsaUrl || TSA_SERVERS[0])}" placeholder="http://…" spellcheck="false"><datalist id="tsa-servers">${TSA_SERVERS.map((u) => `<option value="${u}">`).join('')}</datalist></label>
-    <div class="tiny muted ts-url" ${settings.tsaOn ? '' : 'hidden'}>Proves when you signed, independently of this device's clock. Needs internet. Only a fingerprint (hash) of your signature is sent to the server — never the document.</div>`
+    <div class="tiny muted ts-url" ${settings.tsaOn ? '' : 'hidden'}>Proves when you signed, independently of this device's clock. Needs internet. Only a fingerprint (hash) of your signature is sent to the server — never the document.</div>
+    <div class="small" style="font-weight:600">Long-term validation</div>
+    <label class="check small"><input type="checkbox" name="ltv" ${settings.signLtv ? 'checked' : ''}> Include proof that my certificate was not revoked (LTV)</label>
+    <div class="tiny muted ltv-note">The signature can then still be checked years from now, after the certificate has expired. ChillPDF asks the certificate authority's revocation service while signing (needs internet; only certificate serial numbers are sent). Best combined with a timestamp.</div>
+    <div class="tiny muted ltv-self" hidden>Not available for self-signed Digital IDs — there is no certificate authority to ask.</div>`
     : '';
   const sigs = signatures().filter((s) => s.kind === 'signature');
   const body = h(`<div class="col">
@@ -453,6 +457,14 @@ export async function digitalSign(t, preset) {
     const system = idSel.value.startsWith('sys:');
     $('.pw-row', body).hidden = system;
     $('.sys-row', body).hidden = !system;
+    // long-term validation needs a certificate authority behind the ID
+    const ltvBox = $('[name=ltv]', body);
+    if (ltvBox) {
+      const self = !!idSel.selectedOptions[0]?.dataset.self;
+      ltvBox.disabled = self;
+      $('.ltv-note', body).hidden = self;
+      $('.ltv-self', body).hidden = !self;
+    }
   };
   idSel.onchange = syncSource;
   syncSource();
@@ -473,7 +485,7 @@ export async function digitalSign(t, preset) {
     place = await dragRect(t, 'Drag a box where the signature should appear (Esc to cancel)');
     if (!place) return;
   }
-  const opts = { reason: r.reason || null, location: r.location || null, contact: r.contact || null, show_name: r.show_name, show_date: r.show_date, show_reason: r.show_reason, certify: r.certify ? Number(r.certify) : null, tsa };
+  const opts = { reason: r.reason || null, location: r.location || null, contact: r.contact || null, show_name: r.show_name, show_date: r.show_date, show_reason: r.show_reason, certify: r.certify ? Number(r.certify) : null, tsa, ltv: !!r.ltv && !idSel.selectedOptions[0]?.dataset.self };
   if (place) {
     opts.page = place.page;
     opts.rect = place.rect;
@@ -488,6 +500,7 @@ export async function digitalSign(t, preset) {
   if (canStamp) {
     settings.tsaOn = !!r.stamp;
     if (tsa) settings.tsaUrl = tsa;
+    if (!idSel.selectedOptions[0]?.dataset.self) settings.signLtv = !!r.ltv;
   }
   if (tg.finalize !== 'download' && (await confirmBox('Signed', 'The signed document was saved. Open it now to view and verify the signature?', 'Open signed file'))) {
     const nt = await app.openPath(tg.final_path || tg.path, tg.name);
@@ -499,9 +512,21 @@ export async function digitalSign(t, preset) {
 function statusOf(s) {
   if (s.error) return { cls: 'err', text: 'Invalid', detail: s.error };
   if (!s.integrity_ok || !s.signature_ok) return { cls: 'err', text: 'Invalid — document altered', detail: 'The signed content was changed after signing.' };
-  if (!s.covers_whole_file) return { cls: 'warn', text: 'Valid, with later changes', detail: 'The signed revision is intact; changes (e.g. additional signatures or comments) were added afterwards.' };
+  if (s.revocation === 'revoked') return { cls: 'err', text: 'Certificate revoked', detail: `The signer's certificate was revoked${s.revocation_time ? ' on ' + new Date(s.revocation_time).toLocaleDateString() : ''}. Do not rely on this signature unless a trusted timestamp proves it was made before that date.` };
+  if (!s.covers_whole_file && !s.only_validation_added) return { cls: 'warn', text: 'Valid, with later changes', detail: 'The signed revision is intact; changes (e.g. additional signatures or comments) were added afterwards.' };
   if (!s.trusted) return { cls: 'warn', text: 'Valid, identity unknown', detail: s.self_signed ? 'Self-signed certificate. Trust it only if you know it belongs to the signer.' : 'The certificate is not in your trusted list.' };
   return { cls: 'ok', text: 'Valid & trusted', detail: 'Unchanged since signing and signed by a trusted identity.' };
+}
+
+// Row describing the revocation information embedded with a signature (long-term validation).
+function revocationRow(s) {
+  if (!s.revocation) return '';
+  const when = s.revocation_time ? new Date(s.revocation_time).toLocaleString() : '';
+  const src = s.revocation_source === 'CRL' ? 'revocation list (CRL)' : 'OCSP response';
+  if (s.revocation === 'revoked') return `<tr><td>Revocation</td><td><span class="badge err">Revoked</span> ${esc(when)} — embedded ${src}</td></tr>`;
+  if (s.revocation !== 'good') return `<tr><td>Revocation</td><td><span class="badge warn">Unknown</span> the embedded ${src} does not know this certificate</td></tr>`;
+  const ltv = s.ltv ? '<span class="badge ok">LTV enabled</span>' : '<span class="badge warn">Incomplete</span><div class="muted">Revocation information is missing for part of the certificate chain.</div>';
+  return `<tr><td>Revocation</td><td>Not revoked as of ${esc(when)} — embedded ${src} ${ltv}</td></tr>`;
 }
 
 // Row describing the RFC 3161 timestamp of a signature, if it has one.
@@ -532,7 +557,7 @@ export async function renderSignatureList(t, body) {
     body.appendChild(
       h(`<div class="list-item" style="cursor:default"><div class="row"><b class="grow ellipsis">${esc(s.signer || s.field)}</b><span class="badge ${st.cls}">${st.text}</span></div>
       <div class="tiny muted" style="margin-top:6px">${esc(st.detail)}</div>
-      <table class="kv tiny" style="margin-top:6px"><tr><td>Signed</td><td>${esc(formatPdfDate(s.signed_at))}${s.timestamp ? '' : ' <span class="muted">(signer’s device clock)</span>'}</td></tr>${stampRow(s)}${s.reason ? `<tr><td>Reason</td><td>${esc(s.reason)}</td></tr>` : ''}${s.location ? `<tr><td>Location</td><td>${esc(s.location)}</td></tr>` : ''}<tr><td>Issuer</td><td>${esc(s.issuer || '—')}</td></tr><tr><td>Certificate</td><td>${s.cert_valid_now ? 'Within validity period' : 'Expired / not yet valid'}</td></tr><tr><td>Format</td><td>${esc(s.sub_filter)}</td></tr></table></div>`),
+      <table class="kv tiny" style="margin-top:6px"><tr><td>Signed</td><td>${esc(formatPdfDate(s.signed_at))}${s.timestamp ? '' : ' <span class="muted">(signer’s device clock)</span>'}</td></tr>${stampRow(s)}${revocationRow(s)}${s.reason ? `<tr><td>Reason</td><td>${esc(s.reason)}</td></tr>` : ''}${s.location ? `<tr><td>Location</td><td>${esc(s.location)}</td></tr>` : ''}<tr><td>Issuer</td><td>${esc(s.issuer || '—')}</td></tr><tr><td>Certificate</td><td>${s.cert_valid_now ? 'Within validity period' : 'Expired / not yet valid'}</td></tr><tr><td>Format</td><td>${esc(s.sub_filter)}</td></tr></table></div>`),
     );
   }
 }

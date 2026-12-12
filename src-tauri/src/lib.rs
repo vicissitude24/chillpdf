@@ -289,14 +289,15 @@ fn pdf_args(args: &[String]) -> Vec<FileRef> {
         .collect()
 }
 
-/// HTTP client the engine uses to reach a timestamp server (RFC 3161). Only the hash of the
-/// signature is sent; the document never leaves the device.
+/// HTTP client the engine uses to reach timestamp servers (RFC 3161) and certificate
+/// revocation services (OCSP, CRL). Only hashes and certificate serial numbers are sent;
+/// the document never leaves the device.
 struct TsaHttp;
 
-impl chillpdf_core::sign::HttpPost for TsaHttp {
-    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl TsaHttp {
+    fn run(req: impl FnOnce(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder) -> anyhow::Result<Vec<u8>> {
         let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).user_agent("ChillPDF/1.0").build()?;
-        let r = client.post(url).header("Content-Type", content_type).body(body.to_vec()).send().map_err(|e| {
+        let r = req(&client).send().map_err(|e| {
             if e.is_timeout() {
                 anyhow::anyhow!("the server did not answer in time")
             } else if e.is_connect() {
@@ -309,6 +310,15 @@ impl chillpdf_core::sign::HttpPost for TsaHttp {
             anyhow::bail!("the server answered HTTP {}", r.status().as_u16());
         }
         Ok(r.bytes()?.to_vec())
+    }
+}
+
+impl chillpdf_core::sign::HttpPost for TsaHttp {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Self::run(|c| c.post(url).header("Content-Type", content_type).body(body.to_vec()))
+    }
+    fn get(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        Self::run(|c| c.get(url))
     }
 }
 

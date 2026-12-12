@@ -27,5 +27,7 @@ spki = "0.7"
 p12-keystore = "0.2"
 rand = "0.8"
 signature = "2"
+x509-ocsp = "0.2"
+sha1 = "0.10"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }

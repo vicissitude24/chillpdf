@@ -150,15 +150,15 @@ async fn main() -> anyhow::Result<()> {
 /// server while developing. The real apps use their TLS-capable HTTP client.
 struct PlainHttp;
 
-impl chillpdf_core::sign::HttpPost for PlainHttp {
-    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl PlainHttp {
+    fn exchange(url: &str, head: &dyn Fn(&str, &str) -> String, body: &[u8]) -> anyhow::Result<Vec<u8>> {
         use std::io::{Read, Write};
         let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("the dev bridge only speaks plain http://"))?;
         let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".to_string()));
         let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
         let mut s = std::net::TcpStream::connect(&addr)?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
-        write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+        s.write_all(head(&path, host).as_bytes())?;
         s.write_all(body)?;
         let mut resp = Vec::new();
         s.read_to_end(&mut resp)?;
@@ -169,6 +169,16 @@ impl chillpdf_core::sign::HttpPost for PlainHttp {
             anyhow::bail!("HTTP {status}");
         }
         Ok(resp[split + 4..].to_vec())
+    }
+}
+
+impl chillpdf_core::sign::HttpPost for PlainHttp {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let len = body.len();
+        Self::exchange(url, &|path, host| format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"), body)
+    }
+    fn get(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        Self::exchange(url, &|path, host| format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"), &[])
     }
 }
 
