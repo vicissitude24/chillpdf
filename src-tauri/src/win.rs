@@ -204,7 +204,7 @@ pub fn is_default_pdf_app() -> bool {
 // token: ChillPDF hands over a SHA-256 hash and receives the signature back.
 // ---------------------------------------------------------------------------------------------
 
-use chillpdf_core::sign::{describe_der, DigitalId, ExternalSigner};
+use chillpdf_core::sign::{describe_der, ecdsa_raw_to_der, DigitalId, ExternalSigner};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::w;
@@ -224,6 +224,7 @@ pub fn set_sign_window(hwnd: isize) {
 }
 
 const OID_RSA: &str = "1.2.840.113549.1.1.1";
+const OID_EC: &str = "1.2.840.10045.2.1";
 
 pub struct WinCertStore;
 
@@ -257,8 +258,22 @@ fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Public-key algorithm OID of a certificate ("" when unreadable).
+unsafe fn key_alg(ctx: *const CERT_CONTEXT) -> String {
+    let info = (*ctx).pCertInfo;
+    if info.is_null() {
+        return String::new();
+    }
+    let alg = (*info).SubjectPublicKeyInfo.Algorithm.pszObjId;
+    if alg.is_null() {
+        String::new()
+    } else {
+        alg.to_string().unwrap_or_default()
+    }
+}
+
 /// A certificate is offered for signing when Windows knows a private key for it, the key is RSA
-/// and the certificate is inside its validity period.
+/// or elliptic-curve and the certificate is inside its validity period.
 unsafe fn usable(ctx: *const CERT_CONTEXT) -> bool {
     let mut len = 0u32;
     if CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, None, &mut len).is_err() {
@@ -268,8 +283,8 @@ unsafe fn usable(ctx: *const CERT_CONTEXT) -> bool {
     if info.is_null() {
         return false;
     }
-    let alg = (*info).SubjectPublicKeyInfo.Algorithm.pszObjId;
-    if alg.is_null() || alg.to_string().map(|s| s != OID_RSA).unwrap_or(true) {
+    let alg = key_alg(ctx);
+    if alg != OID_RSA && alg != OID_EC {
         return false;
     }
     CertVerifyTimeValidity(None, info) == 0
@@ -368,12 +383,18 @@ impl ExternalSigner for WinCertStore {
             if hwnd != 0 {
                 let _ = NCryptSetProperty(NCRYPT_HANDLE(handle.0), NCRYPT_WINDOW_HANDLE_PROPERTY, &hwnd.to_ne_bytes(), NCRYPT_FLAGS(0));
             }
+            let ec = key_alg(cert.0) == OID_EC;
             let pad = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: BCRYPT_SHA256_ALGORITHM };
             // One call with a buffer large enough for any RSA key up to 8192 bits, so a
             // smart card asks for its PIN only once.
             let mut sig = vec![0u8; 1024];
             let mut len = 0u32;
-            let r = NCryptSignHash(key, Some(&pad as *const _ as *const core::ffi::c_void), &hash, Some(&mut sig), &mut len, NCRYPT_PAD_PKCS1_FLAG);
+            let r = if ec {
+                // ECDSA: no padding; the result is r‖s
+                NCryptSignHash(key, None, &hash, Some(&mut sig), &mut len, NCRYPT_FLAGS(0))
+            } else {
+                NCryptSignHash(key, Some(&pad as *const _ as *const core::ffi::c_void), &hash, Some(&mut sig), &mut len, NCRYPT_PAD_PKCS1_FLAG)
+            };
             if must_free.as_bool() {
                 let _ = NCryptFreeObject(NCRYPT_HANDLE(handle.0));
             }
@@ -385,6 +406,9 @@ impl ExternalSigner for WinCertStore {
                 }
             })?;
             sig.truncate(len as usize);
+            if ec {
+                return ecdsa_raw_to_der(&sig);
+            }
             Ok(sig)
         }
     }

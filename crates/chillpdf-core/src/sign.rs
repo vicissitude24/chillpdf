@@ -45,6 +45,11 @@ const OID_SIGNED_DATA: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::
 const OID_TIMESTAMP_TOKEN: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
 const OID_TST_INFO: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
 const OID_SHA256_RSA: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const OID_ECDSA_SHA256: der::oid::ObjectIdentifier = der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const OID_RSA_KEY: &str = "1.2.840.113549.1.1.1";
+const OID_EC_KEY: &str = "1.2.840.10045.2.1";
+const OID_CURVE_P256: &str = "1.2.840.10045.3.1.7";
+const OID_CURVE_P384: &str = "1.3.132.0.34";
 
 /// Room reserved for the CMS signature (a timestamp token with its TSA chain needs more).
 const SIG_PLACEHOLDER_BYTES: usize = 24 * 1024;
@@ -59,6 +64,9 @@ pub trait ExternalSigner {
     /// DER certificates for `id`, signer first, then its issuers.
     fn chain(&self, id: &str) -> Result<Vec<Vec<u8>>>;
     /// RSASSA-PKCS1-v1_5 signature with SHA-256 over `data`.
+    /// RSA keys: RSASSA-PKCS1-v1_5 with SHA-256 over `data`.
+    /// EC keys (P-256 / P-384): ECDSA with SHA-256 over `data`, DER encoded
+    /// (see [`ecdsa_raw_to_der`] for stores that return the fixed-size r‖s form).
     fn sign(&self, id: &str, data: &[u8]) -> Result<Vec<u8>>;
 }
 
@@ -416,11 +424,35 @@ fn pdf_text(s: &str) -> Object {
 /// Sign with a Digital ID kept by ChillPDF (a password-protected .p12 in the app data folder).
 pub fn sign(data_dir: &Path, bytes: &[u8], id: &str, password: &str, opts: &SignOpts, http: Option<&dyn HttpPost>) -> Result<Vec<u8>> {
     let (key_der, chain) = open_p12(&export_id(data_dir, id)?, password)?;
-    let key = RsaPrivateKey::from_pkcs8_der(&key_der).map_err(|_| anyhow!("Only RSA Digital IDs are supported for signing"))?;
-    let signer = SigningKey::<Sha256>::new(key);
+    enum Key {
+        Rsa(SigningKey<Sha256>),
+        P256(p256::ecdsa::SigningKey),
+        P384(p384::ecdsa::SigningKey),
+    }
+    let key = if let Ok(k) = RsaPrivateKey::from_pkcs8_der(&key_der) {
+        Key::Rsa(SigningKey::<Sha256>::new(k))
+    } else if let Ok(k) = <p256::ecdsa::SigningKey as p256::pkcs8::DecodePrivateKey>::from_pkcs8_der(&key_der) {
+        Key::P256(k)
+    } else if let Ok(k) = <p384::ecdsa::SigningKey as p384::pkcs8::DecodePrivateKey>::from_pkcs8_der(&key_der) {
+        Key::P384(k)
+    } else {
+        bail!("This Digital ID uses a key type ChillPDF cannot sign with (supported: RSA, ECDSA P-256 and P-384)");
+    };
     let raw = |msg: &[u8]| -> Result<Vec<u8>> {
+        use signature::hazmat::PrehashSigner;
         use signature::{SignatureEncoding, Signer};
-        Ok(signer.try_sign(msg).map_err(|e| anyhow!("Signing failed: {e}"))?.to_vec())
+        let fail = |e: signature::Error| anyhow!("Signing failed: {e}");
+        Ok(match &key {
+            Key::Rsa(k) => k.try_sign(msg).map_err(fail)?.to_vec(),
+            Key::P256(k) => {
+                let sig: p256::ecdsa::Signature = k.sign_prehash(&Sha256::digest(msg)).map_err(fail)?;
+                sig.to_der().as_bytes().to_vec()
+            }
+            Key::P384(k) => {
+                let sig: p384::ecdsa::Signature = k.sign_prehash(&Sha256::digest(msg)).map_err(fail)?;
+                sig.to_der().as_bytes().to_vec()
+            }
+        })
     };
     sign_with(bytes, &chain, &raw, opts, http)
 }
@@ -435,7 +467,8 @@ pub fn sign_external(ext: &dyn ExternalSigner, bytes: &[u8], id: &str, opts: &Si
     sign_with(bytes, &chain, &raw, opts, http)
 }
 
-/// The PDF side of signing; `raw` produces the RSA PKCS#1 v1.5 / SHA-256 signature.
+/// The PDF side of signing; `raw` produces the signature over the signed attributes
+/// (see [`ExternalSigner::sign`] for the expected form per key type).
 pub fn sign_with(bytes: &[u8], chain: &[Certificate], raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, opts: &SignOpts, http: Option<&dyn HttpPost>) -> Result<Vec<u8>> {
     let tsa = opts.tsa.as_deref().map(str::trim).filter(|u| !u.is_empty());
     if tsa.is_some() && http.is_none() {
@@ -655,41 +688,145 @@ fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
 }
 
-/// Adapter that lets the CMS builder sign through any RSA key holder.
+/// Signature bytes as the key holder returned them (already in their CMS form).
+struct RawSig(Vec<u8>);
+
+impl spki::SignatureBitStringEncoding for RawSig {
+    fn to_bitstring(&self) -> der::Result<der::asn1::BitString> {
+        der::asn1::BitString::from_bytes(&self.0)
+    }
+}
+
+/// Adapter that lets the CMS builder sign through any key holder (file, Windows, smart card).
 struct CmsSigner<'a> {
-    vk: VerifyingKey<Sha256>,
+    alg: AlgorithmIdentifierOwned,
     raw: &'a dyn Fn(&[u8]) -> Result<Vec<u8>>,
     failure: std::cell::RefCell<Option<anyhow::Error>>,
 }
 
 impl signature::Keypair for CmsSigner<'_> {
-    type VerifyingKey = VerifyingKey<Sha256>;
-    fn verifying_key(&self) -> Self::VerifyingKey {
-        self.vk.clone()
-    }
+    type VerifyingKey = ();
+    fn verifying_key(&self) -> Self::VerifyingKey {}
 }
 
 impl spki::DynSignatureAlgorithmIdentifier for CmsSigner<'_> {
     fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
-        Ok(AlgorithmIdentifierOwned { oid: OID_SHA256_RSA, parameters: Some(der::Any::from(der::asn1::AnyRef::NULL)) })
+        Ok(self.alg.clone())
     }
 }
 
-impl signature::Signer<rsa::pkcs1v15::Signature> for CmsSigner<'_> {
-    fn try_sign(&self, msg: &[u8]) -> std::result::Result<rsa::pkcs1v15::Signature, signature::Error> {
-        let bytes = (self.raw)(msg).map_err(|e| {
+impl signature::Signer<RawSig> for CmsSigner<'_> {
+    fn try_sign(&self, msg: &[u8]) -> std::result::Result<RawSig, signature::Error> {
+        (self.raw)(msg).map(RawSig).map_err(|e| {
             *self.failure.borrow_mut() = Some(e);
             signature::Error::new()
-        })?;
-        rsa::pkcs1v15::Signature::try_from(bytes.as_slice())
+        })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum KeyKind {
+    Rsa,
+    P256,
+    P384,
+}
+
+/// Key type of a certificate's public key.
+fn key_kind(spki: &SubjectPublicKeyInfoOwned) -> Option<KeyKind> {
+    match spki.algorithm.oid.to_string().as_str() {
+        OID_RSA_KEY => Some(KeyKind::Rsa),
+        OID_EC_KEY => {
+            let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<der::oid::ObjectIdentifier>().ok())?.to_string();
+            match curve.as_str() {
+                OID_CURVE_P256 => Some(KeyKind::P256),
+                OID_CURVE_P384 => Some(KeyKind::P384),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Convert an ECDSA signature in the fixed-size r‖s form (as CNG and smart cards return it)
+/// to the DER form used in CMS.
+pub fn ecdsa_raw_to_der(rs: &[u8]) -> Result<Vec<u8>> {
+    if rs.is_empty() || rs.len() % 2 != 0 {
+        bail!("Unexpected ECDSA signature size");
+    }
+    let int = |v: &[u8]| {
+        let mut v: Vec<u8> = v.iter().copied().skip_while(|b| *b == 0).collect();
+        if v.first().map(|b| b & 0x80 != 0).unwrap_or(true) {
+            v.insert(0, 0);
+        }
+        der_tlv(0x02, &v)
+    };
+    let (r, s) = rs.split_at(rs.len() / 2);
+    Ok(der_seq(&[int(r), int(s)].concat()))
+}
+
+/// Check `sig` over `msg` with the public key in `spki_der`. `alg` is the signature
+/// algorithm OID; `digest_oid` is used when the algorithm does not name its hash.
+/// Ok(None) means: a type ChillPDF cannot check.
+fn verify_signature(spki_der: &[u8], alg: &str, digest_oid: &str, msg: &[u8], sig: &[u8]) -> Result<Option<bool>> {
+    const SHA1: &str = "1.3.14.3.2.26";
+    const SHA256: &str = "2.16.840.1.101.3.4.2.1";
+    const SHA384: &str = "2.16.840.1.101.3.4.2.2";
+    const SHA512: &str = "2.16.840.1.101.3.4.2.3";
+    let (family, hash) = match alg {
+        "1.2.840.113549.1.1.1" => ("rsa", digest_oid),
+        "1.2.840.113549.1.1.11" => ("rsa", SHA256),
+        "1.2.840.113549.1.1.12" => ("rsa", SHA384),
+        "1.2.840.113549.1.1.13" => ("rsa", SHA512),
+        "1.2.840.10045.2.1" => ("ec", digest_oid),
+        "1.2.840.10045.4.3.2" => ("ec", SHA256),
+        "1.2.840.10045.4.3.3" => ("ec", SHA384),
+        "1.2.840.10045.4.3.4" => ("ec", SHA512),
+        _ => return Ok(None),
+    };
+    if hash == SHA1 || !matches!(hash, SHA256 | SHA384 | SHA512) {
+        return Ok(None);
+    }
+    let spki = SubjectPublicKeyInfoOwned::from_der(spki_der)?;
+    let kind = key_kind(&spki);
+    if family == "rsa" {
+        if kind != Some(KeyKind::Rsa) {
+            return Ok(Some(false));
+        }
+        let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(spki_der)?;
+        let Ok(sigv) = rsa::pkcs1v15::Signature::try_from(sig) else { return Ok(Some(false)) };
+        return Ok(Some(match hash {
+            SHA512 => VerifyingKey::<sha2::Sha512>::new(pk).verify(msg, &sigv).is_ok(),
+            SHA384 => VerifyingKey::<sha2::Sha384>::new(pk).verify(msg, &sigv).is_ok(),
+            _ => VerifyingKey::<Sha256>::new(pk).verify(msg, &sigv).is_ok(),
+        }));
+    }
+    use signature::hazmat::PrehashVerifier;
+    let prehash = hash_by_oid(hash, msg).ok_or_else(|| anyhow!("Unsupported digest"))?;
+    Ok(match kind {
+        Some(KeyKind::P256) => {
+            let vk = <p256::ecdsa::VerifyingKey as p256::pkcs8::DecodePublicKey>::from_public_key_der(spki_der)?;
+            let Ok(s) = p256::ecdsa::Signature::from_der(sig) else { return Ok(Some(false)) };
+            Some(vk.verify_prehash(&prehash, &s).is_ok())
+        }
+        Some(KeyKind::P384) => {
+            let vk = <p384::ecdsa::VerifyingKey as p384::pkcs8::DecodePublicKey>::from_public_key_der(spki_der)?;
+            let Ok(s) = p384::ecdsa::Signature::from_der(sig) else { return Ok(Some(false)) };
+            Some(vk.verify_prehash(&prehash, &s).is_ok())
+        }
+        Some(KeyKind::Rsa) => Some(false),
+        None => None,
+    })
 }
 
 fn build_cms(raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, chain: &[Certificate], digest: &[u8]) -> Result<Vec<u8>> {
     let leaf = &chain[0];
     let spki_der = leaf.tbs_certificate.subject_public_key_info.to_der()?;
-    let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der).map_err(|_| anyhow!("Only RSA certificates can sign in ChillPDF for now (this one uses another key type)"))?;
-    let signer = CmsSigner { vk: VerifyingKey::<Sha256>::new(pk.clone()), raw, failure: Default::default() };
+    let alg = match key_kind(&leaf.tbs_certificate.subject_public_key_info) {
+        Some(KeyKind::Rsa) => AlgorithmIdentifierOwned { oid: OID_SHA256_RSA, parameters: Some(der::Any::from(der::asn1::AnyRef::NULL)) },
+        Some(KeyKind::P256) | Some(KeyKind::P384) => AlgorithmIdentifierOwned { oid: OID_ECDSA_SHA256, parameters: None },
+        None => bail!("This certificate uses a key type ChillPDF cannot sign with (supported: RSA, ECDSA P-256 and P-384)"),
+    };
+    let signer = CmsSigner { alg, raw, failure: Default::default() };
     let eci = EncapsulatedContentInfo { econtent_type: OID_DATA, econtent: None };
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: leaf.tbs_certificate.issuer.clone(),
@@ -708,7 +845,7 @@ fn build_cms(raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, chain: &[Certificate], dige
     for c in chain {
         sdb.add_certificate(CertificateChoices::Certificate(c.clone())).map_err(cmse)?;
     }
-    if let Err(e) = sdb.add_signer_info::<_, rsa::pkcs1v15::Signature>(sib) {
+    if let Err(e) = sdb.add_signer_info::<_, RawSig>(sib) {
         // the key holder's own message (wrong PIN, card removed, cancelled) beats "CMS error"
         return Err(signer.failure.borrow_mut().take().unwrap_or_else(|| cmse(e)));
     }
@@ -719,8 +856,7 @@ fn build_cms(raw: &dyn Fn(&[u8]) -> Result<Vec<u8>>, chain: &[Certificate], dige
     let sd: SignedData = ci.content.decode_as()?;
     let si = sd.signer_infos.0.iter().next().ok_or_else(|| anyhow!("No signer"))?;
     let attrs = si.signed_attrs.as_ref().ok_or_else(|| anyhow!("No signed attributes"))?.to_der()?;
-    let sig = rsa::pkcs1v15::Signature::try_from(si.signature.as_bytes())?;
-    if VerifyingKey::<Sha256>::new(pk).verify(&attrs, &sig).is_err() {
+    if verify_signature(&spki_der, &si.signature_algorithm.oid.to_string(), &OID_SHA256.to_string(), &attrs, si.signature.as_bytes())? != Some(true) {
         bail!("The key did not produce a valid signature for this certificate — nothing was signed");
     }
     Ok(der)
@@ -898,16 +1034,9 @@ fn check_timestamp(si: &cms::signed_data::SignerInfo) -> Option<(String, String,
             return Ok((tst.gen_time, by, false, Some("The timestamp token was altered".into())));
         }
         let alg = tsi.signature_algorithm.oid.to_string();
-        if !alg.starts_with("1.2.840.113549.1.1.") {
-            return Ok((tst.gen_time, by, false, Some("The timestamp uses a signature type ChillPDF cannot check yet (the time shown is as stated by the authority)".into())));
-        }
-        let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&cert.tbs_certificate.subject_public_key_info.to_der()?)?;
-        let sigv = rsa::pkcs1v15::Signature::try_from(tsi.signature.as_bytes())?;
         let signed_der = attrs.to_der()?;
-        let ok = match digest_oid.as_str() {
-            "2.16.840.1.101.3.4.2.3" => VerifyingKey::<sha2::Sha512>::new(pk).verify(&signed_der, &sigv).is_ok(),
-            "2.16.840.1.101.3.4.2.2" => VerifyingKey::<sha2::Sha384>::new(pk).verify(&signed_der, &sigv).is_ok(),
-            _ => VerifyingKey::<Sha256>::new(pk).verify(&signed_der, &sigv).is_ok(),
+        let Some(ok) = verify_signature(&cert.tbs_certificate.subject_public_key_info.to_der()?, &alg, &digest_oid, &signed_der, tsi.signature.as_bytes())? else {
+            return Ok((tst.gen_time, by, false, Some("The timestamp uses a signature type ChillPDF cannot check yet (the time shown is as stated by the authority)".into())));
         };
         Ok((tst.gen_time, by, ok, (!ok).then(|| "The timestamp authority's signature does not verify".to_string())))
     })();
@@ -1034,17 +1163,10 @@ pub fn verify(data_dir: &Path, bytes: &[u8]) -> Result<Vec<SigReport>> {
             let signed_der = attrs.to_der()?;
             let spki_der = cert.tbs_certificate.subject_public_key_info.to_der()?;
             let alg = si.signature_algorithm.oid.to_string();
-            if alg == "1.2.840.113549.1.1.1" || alg == "1.2.840.113549.1.1.11" || alg == "1.2.840.113549.1.1.13" || alg == "1.2.840.113549.1.1.12" {
-                let pk = <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der)?;
-                let sigv = rsa::pkcs1v15::Signature::try_from(si.signature.as_bytes())?;
-                rep.signature_ok = match digest_oid.as_str() {
-                    "2.16.840.1.101.3.4.2.3" => VerifyingKey::<sha2::Sha512>::new(pk).verify(&signed_der, &sigv).is_ok(),
-                    "2.16.840.1.101.3.4.2.2" => VerifyingKey::<sha2::Sha384>::new(pk).verify(&signed_der, &sigv).is_ok(),
-                    _ => VerifyingKey::<Sha256>::new(pk).verify(&signed_der, &sigv).is_ok(),
-                };
-            } else {
-                bail!("Signature algorithm {alg} is not supported for verification yet");
-            }
+            rep.signature_ok = match verify_signature(&spki_der, &alg, &digest_oid, &signed_der, si.signature.as_bytes())? {
+                Some(ok) => ok,
+                None => bail!("This signature type (algorithm {alg}) cannot be checked by ChillPDF yet"),
+            };
             Ok(())
         })();
         if let Err(e) = res {
