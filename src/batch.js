@@ -18,6 +18,7 @@ export async function open() {
   const body = h(`<div class="col batch">
     <div class="batch-files"></div>
     <div class="row"><button class="btn sm" data-b="add">${icon('plus')} Add PDF files</button><button class="btn sm ghost" data-b="clear">Clear</button><span class="grow"></span><span class="small muted cnt"></span></div>
+    <div class="row batch-presets"><label class="field grow"><span>Saved sequence</span><select name="preset"></select></label><button class="btn sm" data-b="psave">${icon('save')} Save as…</button><button class="btn sm ghost" data-b="pdel">Delete</button></div>
     <b class="small">What to do with every file</b>
     <div class="batch-ops">
       <label class="check"><input type="checkbox" name="watermark"> Add a text watermark</label>
@@ -52,7 +53,36 @@ export async function open() {
     $('.cnt', body).textContent = files.length ? `${files.length} file${files.length > 1 ? 's' : ''}` : '';
   };
   const sync = () => $$('.sub', body).forEach((s) => s.classList.toggle('hidden', !$(`[name=${s.dataset.for}]`, body).checked));
-  body.addEventListener('change', sync);
+  // ---- saved sequences: the ticked operations and their options, kept on this device.
+  // Passwords are never stored; a sequence that protects files asks for one each run.
+  const CHECKS = ['watermark', 'numbers', 'ocr', 'compress', 'flatten', 'sanitize', 'protect'];
+  const VALUES = ['wm_text', 'wm_layout', 'num_style', 'num_pos', 'ocr_lang', 'cmp_q', 'suffix'];
+  const el = (n) => $(`[name=${n}]`, body);
+  const presets = () => (Array.isArray(settings.batchPresets) ? settings.batchPresets : []);
+  const snapshot = () => ({ on: CHECKS.filter((n) => el(n).checked), val: Object.fromEntries(VALUES.map((n) => [n, el(n).value])) });
+  const drawPresets = (selected = '') => {
+    const list = presets();
+    el('preset').innerHTML = `<option value="">${list.length ? 'Choose a saved sequence…' : 'None saved yet'}</option>` + list.map((p) => `<option ${p.name === selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    $('[data-b=pdel]', body).disabled = !selected;
+  };
+  const applyPreset = (name) => {
+    const p = presets().find((x) => x.name === name);
+    $('[data-b=pdel]', body).disabled = !p;
+    if (!p) return;
+    for (const n of CHECKS) el(n).checked = p.on.includes(n);
+    for (const n of VALUES) {
+      if (p.val[n] == null) continue;
+      el(n).value = p.val[n];
+      if (el(n).tagName === 'SELECT' && el(n).value !== p.val[n]) el(n).selectedIndex = 0; // option no longer offered
+    }
+    el('pw').value = el('pw2').value = '';
+    sync();
+    if (p.on.includes('protect')) toast('This sequence protects files — enter the password for this run', '', 4000);
+  };
+  body.addEventListener('change', (e) => {
+    if (e.target.name === 'preset') applyPreset(e.target.value);
+    sync();
+  });
   body.addEventListener('click', async (e) => {
     const a = e.target.closest('[data-b]')?.dataset.b;
     if (a === 'add') {
@@ -64,8 +94,29 @@ export async function open() {
       files = [];
       draw();
     }
+    if (a === 'psave') {
+      const snap = snapshot();
+      if (!snap.on.length) return toast('Tick at least one operation first', 'err');
+      const name = (await promptBox('Save sequence', 'Name for this sequence', el('preset').value || '', 'text', snap.on.includes('protect') ? '<div class="tiny muted">The password is not saved — you type it each time the sequence runs.</div>' : ''))?.trim();
+      if (!name) return;
+      const list = presets().filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+      const replaced = list.length !== presets().length;
+      list.push({ name, ...snap });
+      list.sort((x, y) => x.name.localeCompare(y.name));
+      settings.batchPresets = list;
+      drawPresets(name);
+      toast(replaced ? `Sequence “${name}” updated` : `Sequence “${name}” saved`, 'ok');
+    }
+    if (a === 'pdel') {
+      const name = el('preset').value;
+      if (!name) return;
+      settings.batchPresets = presets().filter((p) => p.name !== name);
+      drawPresets();
+      toast(`Sequence “${name}” deleted`);
+    }
   });
   draw();
+  drawPresets();
   sync();
 
   await modal({

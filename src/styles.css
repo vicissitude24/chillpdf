@@ -465,6 +465,8 @@ section:first-child > .reader-page { margin-top: 0; }
 .batch-files .bf.ok .st { color: #16a34a; }
 .batch-files .bf.err .st { color: #dc2626; }
 .batch-files .bf.busy { background: var(--hover, rgba(127,127,127,.1)); }
+.batch-presets { align-items: flex-end; gap: 8px; }
+.batch-presets .btn { margin-bottom: 2px; }
 .batch-ops { display: flex; flex-direction: column; gap: 8px; }
 .batch-ops .sub { display: flex; gap: 8px; margin: -2px 0 2px 26px; flex-wrap: wrap; }
 .batch-ops .sub > * { flex: 1; min-width: 130px; }
