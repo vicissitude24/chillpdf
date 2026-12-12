@@ -404,3 +404,4 @@ section:first-child > .reader-page { margin-top: 0; }
   .reader-scroll { padding: 20px 18px 60px; }
   .reader-title { display: none; }
 }
+.reader-empty { color: var(--r-mute); font-style: italic; font-size: .85em; }

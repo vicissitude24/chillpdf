@@ -301,36 +301,70 @@ export async function readerView(t) {
   };
   apply();
   const n = t.info.pages.length;
+  const scroller = $('.reader-scroll', panel);
   let loaded = 0;
   let loading = false;
+  let closed = false;
+  let emptyRun = null; // consecutive pages without text are grouped into one note
   const sentinel = h('<div class="reader-more small muted">Loading…</div>');
   art.appendChild(sentinel);
-  const loadMore = async (upTo) => {
+  const pageParas = async (i) => {
+    const runs = await bridge.call('runs', { doc: t.id, page: i }).catch(() => []);
+    let paras = paragraphs(runs);
+    if (!paras.length) {
+      // fallback: plain text extraction
+      const txt = await bridge.call('page_text', { doc: t.id, page: i }).catch(() => '');
+      paras = txt
+        .split(/\r?\n\s*\r?\n|\r\n|\n/)
+        .map((x) => x.replace(/\s+/g, ' ').trim())
+        .filter((x) => x.replace(/\W/g, '').length > 1)
+        .map((x) => ({ heading: false, text: x }));
+    }
+    return paras;
+  };
+  const addPage = (i, paras) => {
+    if (!paras.length) {
+      if (emptyRun && emptyRun.last === i - 1) {
+        emptyRun.last = i;
+        emptyRun.label.textContent = `Pages ${emptyRun.first + 1}–${i + 1}`;
+        return;
+      }
+      const sec = h(`<section data-page="${i}"><div class="reader-page"><span>Page ${i + 1}</span></div><p class="reader-empty">No readable text — this page is an image or drawing. Use <b>Convert → OCR</b> if it contains printed text.</p></section>`);
+      emptyRun = { first: i, last: i, label: sec.querySelector('.reader-page span') };
+      art.insertBefore(sec, sentinel);
+      return;
+    }
+    emptyRun = null;
+    const sec = h(`<section data-page="${i}"><div class="reader-page">Page ${i + 1}</div></section>`);
+    for (const p of paras) {
+      const el = document.createElement(p.heading ? 'h3' : 'p');
+      el.textContent = p.text;
+      sec.appendChild(el);
+    }
+    art.insertBefore(sec, sentinel);
+  };
+  // Keep loading until the column is filled past the visible area (or the document ends).
+  const pump = async (minPage = 0) => {
     if (loading) return;
     loading = true;
-    while (loaded < n && loaded <= upTo) {
-      const i = loaded++;
-      const runs = await bridge.call('runs', { doc: t.id, page: i }).catch(() => []);
-      const sec = h(`<section data-page="${i}"><div class="reader-page">Page ${i + 1}</div></section>`);
-      const paras = paragraphs(runs);
-      if (!paras.length) sec.appendChild(h('<p class="muted"><i>No text on this page (scanned image?). Use Convert → OCR to make it readable here.</i></p>'));
-      for (const p of paras) {
-        const el = document.createElement(p.heading ? 'h3' : 'p');
-        el.textContent = p.text;
-        sec.appendChild(el);
+    try {
+      while (!closed && loaded < n) {
+        const needMore = loaded <= minPage || sentinel.getBoundingClientRect().top < scroller.getBoundingClientRect().bottom + 1200;
+        if (!needMore) break;
+        const i = loaded++;
+        addPage(i, await pageParas(i));
+        sentinel.textContent = `Loading… (${loaded} of ${n} pages)`;
       }
-      art.insertBefore(sec, sentinel);
+    } finally {
+      loading = false;
     }
-    sentinel.textContent = loaded >= n ? '— End of document —' : 'Loading…';
-    loading = false;
+    if (loaded >= n) sentinel.textContent = art.querySelector('section p:not(.reader-empty)') ? '— End of document —' : 'This document has no readable text. Scanned pages need OCR (Convert → OCR) first.';
   };
-  await loadMore(Math.max(t.viewer.cur + 2, 4));
+  await pump(t.viewer.cur + 1);
   const start = art.querySelector(`section[data-page="${t.viewer.cur}"]`);
   if (start && t.viewer.cur > 0) start.scrollIntoView();
-  const scroller = $('.reader-scroll', panel);
-  scroller.addEventListener('scroll', () => {
-    if (scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 800) loadMore(loaded + 4);
-  });
+  scroller.addEventListener('scroll', () => pump());
+  new ResizeObserver(() => pump()).observe(scroller);
   panel.onclick = (e) => {
     const a = e.target.closest('[data-a]')?.dataset.a;
     const th = e.target.closest('[data-t]')?.dataset.t;
@@ -347,6 +381,7 @@ export async function readerView(t) {
       bridge.speak([...(s0?.querySelectorAll('p,h3') || [])].map((x) => x.textContent).join('\n'));
     }
     if (a === 'close') {
+      closed = true;
       bridge.stopSpeaking();
       const secs = [...art.querySelectorAll('section')];
       const top = scroller.getBoundingClientRect().top;
