@@ -635,6 +635,11 @@ impl Engine {
 
     /// Export an image object's pixels as PNG.
     pub fn extract_image(&mut self, doc: u32, page: i32, idx: i32) -> Result<Vec<u8>> {
+        crate::engine::encode_png(&self.extract_image_rgba(doc, page, idx)?)
+    }
+
+    /// The pixels of an image object as it is drawn (masks and colour applied).
+    pub fn extract_image_rgba(&mut self, doc: u32, page: i32, idx: i32) -> Result<crate::engine::Rgba> {
         let (p, o) = self.obj(doc, page, idx)?;
         let h = self.doc(doc)?.handle;
         let b = self.b;
@@ -664,7 +669,7 @@ impl Engine {
                 }
             }
             b.FPDFBitmap_Destroy(bmp);
-            crate::engine::encode_png(&crate::engine::Rgba { w, h: hh, data: rgba })
+            Ok(crate::engine::Rgba { w, h: hh, data: rgba })
         }
     }
 }

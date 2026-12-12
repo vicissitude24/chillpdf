@@ -24,3 +24,4 @@ pub mod structure;
 pub mod ltv;
 pub mod office;
 pub mod reflow;
+pub mod word;

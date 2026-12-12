@@ -36,6 +36,7 @@ fn filters(kind: &str) -> (&'static str, Vec<&'static str>) {
         "docx" => ("Word document", vec!["docx"]),
         "odt" => ("OpenDocument text", vec!["odt"]),
         "xlsx" => ("Excel workbook", vec!["xlsx"]),
+        "docx" => ("Word document", vec!["docx"]),
         "pptx" => ("PowerPoint presentation", vec!["pptx"]),
         _ => ("All files", vec!["*"]),
     }
@@ -103,6 +104,7 @@ pub async fn save_target<R: Runtime>(app: AppHandle<R>, name: String, kind: Stri
             "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "odt" => "application/vnd.oasis.opendocument.text",
             "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "p12" => "application/x-pkcs12",
             "cer" => "application/pkix-cert",

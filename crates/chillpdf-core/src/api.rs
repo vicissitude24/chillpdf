@@ -367,6 +367,12 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
             json!(crate::office::export_xlsx(e, d, &pages, &arg::<String>(a, "out")?, &opt(a, "opts").unwrap_or_default())?)
         }
+        "export_docx" => {
+            let d = doc()?;
+            let n = e.page_count(d)?;
+            let pages: Vec<i32> = opt(a, "pages").unwrap_or_else(|| (0..n).collect());
+            json!(crate::word::export_docx(e, d, &pages, &arg::<String>(a, "out")?, &opt(a, "opts").unwrap_or_default())?)
+        }
         "export_pptx" => {
             let d = doc()?;
             let n = e.page_count(d)?;

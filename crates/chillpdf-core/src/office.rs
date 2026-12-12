@@ -12,7 +12,7 @@ use std::io::Write;
 
 // ------------------------------------------------------------------ zip container
 
-struct ZipEntry {
+pub(crate) struct ZipEntry {
     name: String,
     crc: u32,
     csize: u32,
@@ -22,7 +22,7 @@ struct ZipEntry {
 }
 
 /// Minimal ZIP writer (deflate or stored) — all an OOXML package needs.
-struct Zip {
+pub(crate) struct Zip {
     out: Vec<u8>,
     entries: Vec<ZipEntry>,
     dos_time: u16,
@@ -30,7 +30,7 @@ struct Zip {
 }
 
 impl Zip {
-    fn new() -> Zip {
+    pub(crate) fn new() -> Zip {
         use chrono::{Datelike, Timelike};
         let now = chrono::Local::now();
         let dos_date = ((((now.year() - 1980).clamp(0, 127)) as u16) << 9) | ((now.month() as u16) << 5) | now.day() as u16;
@@ -38,7 +38,7 @@ impl Zip {
         Zip { out: Vec::new(), entries: Vec::new(), dos_time, dos_date }
     }
 
-    fn add(&mut self, name: &str, data: &[u8], compress: bool) -> Result<()> {
+    pub(crate) fn add(&mut self, name: &str, data: &[u8], compress: bool) -> Result<()> {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let (body, method) = if compress {
@@ -70,11 +70,11 @@ impl Zip {
         Ok(())
     }
 
-    fn text(&mut self, name: &str, xml: &str) -> Result<()> {
+    pub(crate) fn text(&mut self, name: &str, xml: &str) -> Result<()> {
         self.add(name, xml.as_bytes(), true)
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         let cd_start = self.out.len() as u32;
         for e in &self.entries {
             let o = &mut self.out;
@@ -108,7 +108,7 @@ impl Zip {
 }
 
 /// Escape text for XML and drop the characters XML 1.0 cannot carry.
-fn x(s: &str) -> String {
+pub(crate) fn x(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 8);
     for c in s.chars() {
         match c {
@@ -124,7 +124,7 @@ fn x(s: &str) -> String {
     o
 }
 
-fn write_out(path: &str, bytes: Vec<u8>) -> Result<()> {
+pub(crate) fn write_out(path: &str, bytes: Vec<u8>) -> Result<()> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -134,11 +134,11 @@ fn write_out(path: &str, bytes: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
-const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const DOC_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+pub(crate) const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+pub(crate) const DOC_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-fn core_props(title: &str, author: &str) -> String {
+pub(crate) fn core_props(title: &str, author: &str) -> String {
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     format!(
         r#"{XML}<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>{}</dc:title><dc:creator>{}</dc:creator><cp:lastModifiedBy>{}</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">{now}</dcterms:modified></cp:coreProperties>"#,
@@ -148,11 +148,11 @@ fn core_props(title: &str, author: &str) -> String {
     )
 }
 
-fn app_props() -> String {
+pub(crate) fn app_props() -> String {
     format!(r#"{XML}<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>ChillPDF</Application></Properties>"#)
 }
 
-fn root_rels(main: &str) -> String {
+pub(crate) fn root_rels(main: &str) -> String {
     format!(
         r#"{XML}<Relationships xmlns="{REL_NS}"><Relationship Id="rId1" Type="{DOC_REL}/officeDocument" Target="{main}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="{DOC_REL}/extended-properties" Target="docProps/app.xml"/></Relationships>"#
     )
@@ -185,17 +185,17 @@ pub struct XlsxResult {
 }
 
 #[derive(Clone, Debug)]
-struct Seg {
-    x0: f64,
-    x1: f64,
-    text: String,
-    bold: bool,
+pub(crate) struct Seg {
+    pub(crate) x0: f64,
+    pub(crate) x1: f64,
+    pub(crate) text: String,
+    pub(crate) bold: bool,
 }
 
-struct Line {
-    y0: f64,
-    y1: f64,
-    segs: Vec<Seg>,
+pub(crate) struct Line {
+    pub(crate) y0: f64,
+    pub(crate) y1: f64,
+    pub(crate) segs: Vec<Seg>,
 }
 
 struct OutCell {
@@ -303,9 +303,10 @@ fn rivers(lines: &[&Line]) -> Vec<(f64, f64)> {
     cols
 }
 
-fn page_sheet(lines: &[Line], rows: &mut Vec<Vec<OutCell>>, widths: &mut Vec<f64>) -> usize {
+/// Runs of rows that line up in columns: (first row, one past the last row, column bounds).
+pub(crate) fn table_blocks(lines: &[Line]) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
     if lines.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let left = lines.iter().flat_map(|l| l.segs.first().map(|s| s.x0)).fold(f64::MAX, f64::min);
     let right = lines.iter().flat_map(|l| l.segs.last().map(|s| s.x1)).fold(f64::MIN, f64::max);
@@ -341,6 +342,14 @@ fn page_sheet(lines: &[Line], rows: &mut Vec<Vec<OutCell>>, widths: &mut Vec<f64
         }
         i = end;
     }
+    blocks
+}
+
+fn page_sheet(lines: &[Line], rows: &mut Vec<Vec<OutCell>>, widths: &mut Vec<f64>) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let blocks = table_blocks(lines);
     // 2) the page's main grid: stray multi-part lines are dropped into its columns
     let main: Option<Vec<(f64, f64)>> = blocks.iter().max_by_key(|b| b.1 - b.0).map(|b| b.2.clone());
     // Inside a table a cell goes to the column it overlaps most (headers are often wider
@@ -645,7 +654,7 @@ pub struct PptxResult {
 const EMU: f64 = 12700.0;
 
 /// The typeface name Office should use for a PDF font.
-fn office_font(f: &FontDesc) -> String {
+pub(crate) fn office_font(f: &FontDesc) -> String {
     let n = format!("{} {}", f.family, f.name).to_lowercase().replace([' ', '-', '_'], "");
     for (key, name) in [
         ("timesnewroman", "Times New Roman"),

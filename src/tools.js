@@ -718,6 +718,34 @@ export async function toExcel(t) {
   if (res.empty_pages.length) bits.push(`${res.empty_pages.length} page${res.empty_pages.length > 1 ? 's' : ''} had no text (run OCR for scans)`);
   toast(`Excel file saved: ${bits.join(' · ')}. Check totals against the PDF before relying on them.`, 'ok', 7000);
 }
+export async function toWord(t) {
+  const r = await formBox(
+    'Convert to Word',
+    [
+      { name: 'pages', label: 'Pages (blank = all)', value: '' },
+      { name: 'mode', label: 'Result', type: 'select', value: 'text', options: [{ value: 'text', label: 'Editable text, tables and pictures' }, { value: 'pictures', label: 'Exact picture of each page (not editable)' }] },
+    ],
+    'Convert',
+    { intro: 'Made on this device — nothing is uploaded. Text becomes real paragraphs you can edit, with its fonts, sizes and colours; tables are rebuilt from the way the text lines up. The layout is close, not identical: line drawings and charts are left out, and text in two columns is placed one column after the other. Scanned pages need OCR first.' },
+  );
+  if (!r) return;
+  const tg = await bridge.saveTarget(`${baseName(t)}.docx`, 'docx');
+  if (!tg) return;
+  const pages = r.pages ? parseRanges(r.pages, pagesOf(t)) : null;
+  const res = await withBusy('Building the Word document…', () => withConvertSource(t, (doc) => bridge.call('export_docx', { doc, pages, out: tg.path, opts: { pictures: r.mode === 'pictures', dpi: 150, font: settings.defaultFont, author: settings.author, title: baseName(t) } })));
+  await bridge.finishSave(tg);
+  const n = (v, w) => `${v} ${w}${v === 1 ? '' : 's'}`;
+  const bits = [];
+  if (r.mode === 'pictures') bits.push(`${n(res.pages, 'page')} as pictures`);
+  else {
+    bits.push(`${n(res.paragraphs, 'paragraph')}, ${n(res.tables, 'table')}, ${n(res.images, 'picture')}`);
+    if (res.ocr_pages.length) bits.push(`${n(res.ocr_pages.length, 'scanned page')} used the OCR text`);
+    if (res.picture_pages.length) bits.push(`${n(res.picture_pages.length, 'page')} had no text and stayed a picture (run OCR first)`);
+    if (res.column_pages.length) bits.push(`columns on ${n(res.column_pages.length, 'page')} were joined into one`);
+    if (res.drawings_left_out.length) bits.push(`drawings on ${n(res.drawings_left_out.length, 'page')} were left out`);
+  }
+  toast(`Word file saved: ${bits.join(' · ')}. Compare it with the PDF before sending it on.`, 'ok', 8000);
+}
 export async function toPowerPoint(t) {
   const r = await formBox(
     'Convert to PowerPoint',

@@ -77,7 +77,7 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// List bullets and numbering start a new paragraph.
-fn starts_list_item(s: &str) -> bool {
+pub(crate) fn starts_list_item(s: &str) -> bool {
     let t = s.trim_start();
     let mut ch = t.chars();
     let Some(c0) = ch.next() else { return false };
