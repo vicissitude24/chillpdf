@@ -36,7 +36,6 @@ fn filters(kind: &str) -> (&'static str, Vec<&'static str>) {
         "docx" => ("Word document", vec!["docx"]),
         "odt" => ("OpenDocument text", vec!["odt"]),
         "xlsx" => ("Excel workbook", vec!["xlsx"]),
-        "docx" => ("Word document", vec!["docx"]),
         "pptx" => ("PowerPoint presentation", vec!["pptx"]),
         _ => ("All files", vec!["*"]),
     }

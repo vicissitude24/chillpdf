@@ -762,6 +762,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chillpdf-twain"
+version = "1.0.0"
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"

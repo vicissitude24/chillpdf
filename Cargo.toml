@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/chillpdf-core", "crates/chillpdf-dev", "src-tauri"]
+members = ["crates/chillpdf-core", "crates/chillpdf-dev", "crates/chillpdf-twain", "src-tauri"]
 
 [workspace.package]
 version = "1.0.0"

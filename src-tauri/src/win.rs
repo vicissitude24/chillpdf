@@ -120,6 +120,122 @@ pub fn scan(hwnd: isize, dir: &Path) -> Result<Vec<String>> {
     .map_err(|_| anyhow!("Scanner thread failed"))?
 }
 
+// ---------------------------------------------------------------- TWAIN
+// Older scanners often ship a TWAIN driver only. A TWAIN driver is a DLL that must be
+// loaded by a program of the same bitness, and a faulty one can crash its host, so the
+// drivers are never loaded into ChillPDF itself: two small helper programs (64-bit and
+// 32-bit) do the scan and write the pages as BMP files.
+
+/// One TWAIN scanner; `id` is `"<bits>|<name>"` and is what `twain_scan` takes.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct TwainSource {
+    pub id: String,
+    pub name: String,
+    pub bits: u8,
+}
+
+fn twain_helper(res: &Path, bits: u8) -> std::path::PathBuf {
+    res.join("twain").join(format!("chillpdf-twain{bits}.exe"))
+}
+
+/// Run one helper. Returns its exit code and the lines it printed.
+fn twain_run(res: &Path, bits: u8, args: &[&std::ffi::OsStr], limit: Option<std::time::Duration>) -> Result<(i32, Vec<String>, String)> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = twain_helper(res, bits);
+    if !exe.exists() {
+        return Err(anyhow!("The TWAIN helper is not part of this installation ({})", exe.display()));
+    }
+    let mut child = Command::new(&exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| anyhow!("Could not start the TWAIN helper: {e}"))?;
+    // read both pipes on their own threads so a long list of pages cannot block the helper
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if let Some(l) = limit {
+            if started.elapsed() > l {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("The {bits}-bit TWAIN driver did not answer"));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
+    let out = t_out.join().unwrap_or_default();
+    let errs = t_err.join().unwrap_or_default();
+    let lines = String::from_utf8_lossy(&out).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    Ok((status.code().unwrap_or(1), lines, String::from_utf8_lossy(&errs).trim().to_string()))
+}
+
+/// Scanners that have a TWAIN driver, 64-bit drivers first. The flag says whether a TWAIN
+/// manager was found at all.
+pub fn twain_sources(res: &Path) -> (Vec<TwainSource>, bool) {
+    let mut found = Vec::new();
+    let mut manager = false;
+    for bits in [64u8, 32u8] {
+        let Ok((code, lines, _)) = twain_run(res, bits, &[std::ffi::OsStr::new("--list")], Some(std::time::Duration::from_secs(25))) else { continue };
+        if code != 3 {
+            manager = true;
+        }
+        if code == 0 {
+            for name in lines {
+                found.push(TwainSource { id: format!("{bits}|{name}"), name, bits });
+            }
+        }
+    }
+    (found, manager)
+}
+
+/// Scan with a TWAIN driver; the driver shows its own window. `id` comes from
+/// `twain_sources` (empty: the first scanner found). An empty list means "cancelled".
+pub fn twain_scan(res: &Path, dir: &Path, id: &str) -> Result<Vec<String>> {
+    let (bits, name) = match id.split_once('|') {
+        Some((b, n)) if b == "64" || b == "32" => (b.parse::<u8>().unwrap_or(64), n.to_string()),
+        _ => {
+            let (list, manager) = twain_sources(res);
+            match list.into_iter().next() {
+                Some(s) => (s.bits, s.name),
+                None if manager => return Err(anyhow!("No TWAIN scanner found. Check that the scanner is switched on and that its driver is installed.")),
+                None => return Err(anyhow!("No TWAIN scanner found. TWAIN drivers come with the scanner maker's software; install that first.")),
+            }
+        }
+    };
+    let (code, lines, msg) = twain_run(res, bits, &[std::ffi::OsStr::new("--scan"), dir.as_os_str(), std::ffi::OsStr::new(&name)], None)?;
+    match code {
+        0 => Ok(lines.into_iter().filter(|p| Path::new(p).exists()).collect()),
+        2 => Ok(Vec::new()),
+        3 => Err(anyhow!("TWAIN is not installed for {bits}-bit programs on this computer.")),
+        4 => Err(anyhow!("The scanner \u{201c}{name}\u{201d} was not found. Check that it is switched on and connected.")),
+        _ => Err(anyhow!("TWAIN scan failed{}", if msg.is_empty() { String::new() } else { format!(": {msg}") })),
+    }
+}
+
 /// Encrypt with the current Windows user's DPAPI key.
 pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
     use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};

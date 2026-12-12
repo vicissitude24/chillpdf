@@ -15,6 +15,8 @@ const defaults = {
   recentMax: 30,
   showSidebar: true,
   googleClientId: '',
+  scanDriver: 'wia',
+  twainSource: '',
 };
 
 function load() {

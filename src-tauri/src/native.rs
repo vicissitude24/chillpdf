@@ -40,6 +40,22 @@ pub async fn call<R: Runtime, T: DeserializeOwned + Send + 'static>(app: &AppHan
     }
 }
 
+/// Scanners with a TWAIN driver (Windows only; an empty list elsewhere).
+#[tauri::command]
+pub async fn twain_sources<R: Runtime>(app: AppHandle<R>) -> CmdResult<Value> {
+    #[cfg(windows)]
+    {
+        let res = app.path().resource_dir().map_err(err)?;
+        let (list, manager) = tauri::async_runtime::spawn_blocking(move || crate::win::twain_sources(&res)).await.map_err(err)?;
+        Ok(json!({ "sources": list, "manager": manager }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &app;
+        Ok(json!({ "sources": [], "manager": false }))
+    }
+}
+
 #[tauri::command]
 pub async fn scan<R: Runtime>(app: AppHandle<R>, source: String) -> CmdResult<Vec<FileRef>> {
     let _ = &source;
@@ -55,7 +71,14 @@ pub async fn scan<R: Runtime>(app: AppHandle<R>, source: String) -> CmdResult<Ve
     let paths: Vec<String> = {
         let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).unwrap_or(0);
         let d = dir.clone();
-        tauri::async_runtime::spawn_blocking(move || crate::win::scan(hwnd, &d)).await.map_err(err)?.map_err(err)?
+        if let Some(id) = source.strip_prefix("twain:") {
+            // TWAIN driver, run by a helper program (see win.rs)
+            let res = app.path().resource_dir().map_err(err)?;
+            let id = id.to_string();
+            tauri::async_runtime::spawn_blocking(move || crate::win::twain_scan(&res, &d, &id)).await.map_err(err)?.map_err(err)?
+        } else {
+            tauri::async_runtime::spawn_blocking(move || crate::win::scan(hwnd, &d)).await.map_err(err)?.map_err(err)?
+        }
     };
     #[cfg(all(not(windows), not(target_os = "android")))]
     let paths: Vec<String> = {

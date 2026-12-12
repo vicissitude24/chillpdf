@@ -31,6 +31,9 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # 32-bit target: TWAIN scanner drivers are often 32-bit and need a 32-bit helper
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
@@ -43,9 +46,65 @@ jobs:
           rm -f src-tauri/resources/pdfium/*
           cp pdfium-tmp/bin/pdfium.dll src-tauri/resources/pdfium/
           cp pdfium-tmp/LICENSE src-tauri/resources/pdfium/LICENSE.txt
+      # Optional code signing. Without the WINDOWS_SIGN_PFX_BASE64 secret this does nothing
+      # and the installer is built unsigned, exactly as before. See docs/CODE-SIGNING.md.
+      - name: Code-signing certificate (optional)
+        id: codesign
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_B64) {
+            Write-Host "::notice::No code-signing certificate configured - the installer will be unsigned"
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $pw = ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          Remove-Item $pfx
+          if (-not $cert) { throw "The code-signing file holds no certificate with a private key" }
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+      - name: Build TWAIN scan helpers (64-bit and 32-bit)
+        shell: bash
+        env:
+          # no dependency on the Visual C++ runtime, which may be missing in its 32-bit form
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          for t in x86_64:64 i686:32; do
+            arch=${t%%:*}; bits=${t##*:}
+            cargo build --release -p chillpdf-twain --target $arch-pc-windows-msvc --target-dir target/twain
+            cp target/twain/$arch-pc-windows-msvc/release/chillpdf-twain.exe src-tauri/resources/twain/chillpdf-twain$bits.exe
+          done
+          ls -l src-tauri/resources/twain/
+      - name: Sign TWAIN scan helpers
+        if: steps.codesign.outputs.thumbprint != ''
+        shell: pwsh
+        env:
+          SIGN_THUMBPRINT: ${{ steps.codesign.outputs.thumbprint }}
+          SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          $cert = Get-Item "Cert:\CurrentUser\My\$env:SIGN_THUMBPRINT"
+          $ts = if ($env:SIGN_TIMESTAMP_URL) { $env:SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+          Get-ChildItem src-tauri/resources/twain/*.exe | ForEach-Object {
+            $r = Set-AuthenticodeSignature -FilePath $_.FullName -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $ts
+            if ($r.Status -ne 'Valid') { throw "Signing $($_.Name) failed: $($r.StatusMessage)" }
+          }
       - run: npm ci
       - name: Build installer
-        run: npx tauri build
+        shell: bash
+        env:
+          SIGN_THUMBPRINT: ${{ steps.codesign.outputs.thumbprint }}
+          SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          if [ -n "$SIGN_THUMBPRINT" ]; then
+            printf '{"bundle":{"windows":{"certificateThumbprint":"%s","digestAlgorithm":"sha256","timestampUrl":"%s"}}}' \
+              "$SIGN_THUMBPRINT" "${SIGN_TIMESTAMP_URL:-http://timestamp.digicert.com}" > sign-config.json
+            npx tauri build --config sign-config.json
+          else
+            npx tauri build
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ChillPDF-windows

@@ -422,6 +422,7 @@ pub fn run() {
             files::open_url,
             files::print_file,
             native::scan,
+            native::twain_sources,
             native::ocr_image,
             native::speak,
             native::stop_speaking,

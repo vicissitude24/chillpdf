@@ -125,11 +125,16 @@ export async function printFile(path) {
   const w = window.open(`/api/file?path=${encodeURIComponent(path)}`);
   return w;
 }
-/** Scanner (Windows WIA) or camera document scanner (Android ML Kit). Returns image paths. */
+/** Scanner (Windows WIA, or 'twain:<id>' for a TWAIN driver) or camera document scanner (Android ML Kit). Returns image paths. */
 export async function scan(source = 'auto') {
   if (isTauri) return invoke('scan', { source });
   const files = await webPick('image/*', true, true);
   return Promise.all(files.map(webUpload));
+}
+/** Scanners that have a TWAIN driver (Windows desktop only). -> { sources: [{id,name,bits}], manager } */
+export async function twainSources() {
+  if (isTauri && platform === 'windows') return invoke('twain_sources');
+  return { sources: [], manager: false };
 }
 /** Native OCR (Windows.Media.Ocr / ML Kit) on an image file -> words. null = use engine default. */
 export async function nativeOcr(imagePath, lang) {

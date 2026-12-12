@@ -824,8 +824,56 @@ export async function toPowerPoint(t) {
   if (res.picture_only.length) bits.push(`${res.picture_only.length} page${res.picture_only.length > 1 ? 's' : ''} had no editable text and stayed pictures`);
   toast(`PowerPoint file saved: ${bits.join(' · ')}. Fonts not installed on the other computer will be substituted there.`, 'ok', 7000);
 }
+/** Text of an error from the native side (Tauri rejects with a plain string). */
+function errText(e) {
+  return typeof e === 'string' ? e : e?.message || String(e);
+}
+/**
+ * Get pages from the scanner. On Windows the normal route is WIA; scanners that only
+ * have a TWAIN driver are reached through the TWAIN helper, either because Settings
+ * says so or, after asking, when Windows reports that it has no scanner.
+ */
+async function acquire() {
+  if (bridge.platform !== 'windows') return bridge.scan('auto');
+  if (settings.scanDriver === 'twain') return twainScan(null);
+  try {
+    return await bridge.scan('auto');
+  } catch (e) {
+    if (!/no scanner found/i.test(errText(e))) throw e;
+    const tw = await withBusy('Looking for TWAIN scanners…', () => bridge.twainSources()).catch(() => null);
+    if (!tw?.sources?.length) throw e;
+    const names = tw.sources.map((x) => esc(x.name)).join(', ');
+    const ok = await confirmBox(
+      'Use the TWAIN driver?',
+      `Windows has no scanner of its own kind (WIA), but a TWAIN driver was found: <b>${names}</b>.<br><br>Scan with it? The scanner's own window will open. <span class="small">TWAIN scanning is new in ChillPDF and has not been tried with every scanner.</span>`,
+      'Scan with TWAIN',
+    );
+    if (!ok) return [];
+    return twainScan(tw);
+  }
+}
+async function twainScan(found) {
+  const tw = found || (await withBusy('Looking for TWAIN scanners…', () => bridge.twainSources()));
+  const list = tw?.sources || [];
+  if (!list.length) {
+    throw new Error(
+      tw?.manager
+        ? 'No TWAIN scanner found. Check that the scanner is switched on and that its driver is installed. (Settings › Scanner driver switches back to the Windows driver.)'
+        : 'No TWAIN scanner found. TWAIN drivers come with the scanner maker\'s software; install that first. (Settings › Scanner driver switches back to the Windows driver.)',
+    );
+  }
+  let src = list.find((x) => x.id === settings.twainSource) || list[0];
+  if (list.length > 1) {
+    const many = list.some((x) => list.filter((y) => y.name === x.name).length > 1);
+    const id = await menuPromise(list.map((x) => ({ label: many ? `${x.name} (${x.bits}-bit driver)` : x.name, v: x.id })));
+    if (!id) return [];
+    src = list.find((x) => x.id === id);
+    settings.twainSource = id;
+  }
+  return withBusy(`Scanning with ${src.name}. Use the scanner's window…`, () => bridge.scan(`twain:${src.id}`));
+}
 export async function scanInto(t) {
-  const imgs = await bridge.scan('auto');
+  const imgs = await acquire();
   if (!imgs?.length) return;
   await appendImages(t, imgs.map((f) => f.path));
 }
@@ -856,7 +904,7 @@ export async function imagesToPdf() {
   t.setDirty(true);
 }
 export async function scanNew() {
-  const imgs = await bridge.scan('auto');
+  const imgs = await acquire();
   if (!imgs?.length) return;
   const res = await withBusy('Creating PDF…', () => bridge.call('images_to_pdf', { paths: imgs.map((f) => f.path), page_size: null, dpi: 200, name: `Scan ${new Date().toISOString().slice(0, 10)}.pdf` }));
   const t = app.addTab(res, { name: `Scan ${new Date().toISOString().slice(0, 10)}.pdf`, isNew: true });
@@ -900,6 +948,9 @@ export async function settingsDialog() {
       { name: 'theme', label: 'Appearance', type: 'select', value: settings.theme, options: [{ value: 'system', label: 'Match system' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }] },
       { name: 'renderQuality', label: 'Rendering sharpness', type: 'select', value: String(settings.renderQuality), options: [{ value: '0.75', label: 'Fast (saves memory)' }, { value: '1', label: 'Standard' }, { value: '1.5', label: 'Extra sharp' }] },
       { name: 'ocrLang', label: 'Default OCR language', type: 'select', value: settings.ocrLang, options: ['eng', 'fil', 'spa', 'chi_sim', 'jpn', 'msa'] },
+      ...(bridge.platform === 'windows'
+        ? [{ name: 'scanDriver', label: 'Scanner driver', type: 'select', value: settings.scanDriver, options: [{ value: 'wia', label: 'Windows (WIA), recommended' }, { value: 'twain', label: 'TWAIN, for older scanners (experimental)' }] }]
+        : []),
       ...(def.supported ? [{ type: 'html', html: def.isDefault ? '<div class="small"><b>Default PDF app:</b> ChillPDF opens your PDF files. ✓</div>' : '<div class="row" style="flex-wrap:wrap"><span class="small grow">ChillPDF is not your default PDF app.</span><button type="button" class="btn sm" data-default-app>Make ChillPDF my default PDF app</button></div>' }] : []),
       { type: 'html', html: `<div class="note small">ChillPDF ${esc(info.version || '')} · ${esc(info.platform || bridge.platform)}<br>Your files stay on this device. Google Drive is only contacted when you use a Drive feature.${info.dataDir ? `<br>App data: ${esc(info.dataDir)}` : ''}</div>` },
     ],
@@ -911,6 +962,7 @@ export async function settingsDialog() {
   settings.theme = r.theme;
   settings.renderQuality = Number(r.renderQuality);
   settings.ocrLang = r.ocrLang;
+  if (r.scanDriver) settings.scanDriver = r.scanDriver;
   applyTheme();
   for (const t of app.tabs) {
     t.quality = settings.renderQuality;
