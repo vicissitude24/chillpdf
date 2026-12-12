@@ -93,6 +93,49 @@ fn winansi_escaped(t: &str) -> String {
     o
 }
 
+/// Width in points of `t` set in Helvetica (WinAnsi) at `size`.
+fn helv_text_width(t: &str, size: f64) -> f64 {
+    let bytes: Vec<u8> = t.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect();
+    crate::annots::text_width(&bytes, size, false)
+}
+
+fn js_action(code: &str) -> Dictionary {
+    dictionary! { "S" => "JavaScript", "JS" => pdf_text(code) }
+}
+
+fn js_quote(t: &str) -> String {
+    format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The action a push button runs, as a PDF action dictionary.
+fn button_action(it: &Value, pages: &BTreeMap<u32, ObjectId>) -> Option<Dictionary> {
+    let target = s(it, "target").unwrap_or_default();
+    let target = target.trim();
+    match s(it, "action").as_deref().unwrap_or("none") {
+        "reset" => Some(dictionary! { "S" => "ResetForm" }),
+        "print" => Some(dictionary! { "S" => "Named", "N" => "Print" }),
+        "url" if !target.is_empty() => Some(dictionary! { "S" => "URI", "URI" => Object::string_literal(target.to_string()) }),
+        "page" => {
+            let num = target.parse::<u32>().ok()?;
+            let id = pages.get(&num)?;
+            Some(dictionary! { "S" => "GoTo", "D" => Object::Array(vec![Object::Reference(*id), Object::Name(b"Fit".to_vec())]) })
+        }
+        "submit" if !target.is_empty() => {
+            let (url, flags) = if target.contains("://") {
+                (target.to_string(), 4) // web address: post the values as an HTML form
+            } else {
+                (format!("mailto:{}", target.trim_start_matches("mailto:")), 256) // e-mail: send the whole PDF
+            };
+            Some(dictionary! {
+                "S" => "SubmitForm",
+                "F" => dictionary! { "FS" => "URL", "F" => Object::string_literal(url) },
+                "Flags" => flags,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn safe_name(t: &str, fallback: &str) -> String {
     let v: String = t.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
     if v.is_empty() || v == "Off" {
@@ -155,6 +198,8 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
     };
 
     let mut widgets: Vec<(i32, ObjectId)> = Vec::new();
+    // calculated fields, in the order they are worked out
+    let mut calc_order: Vec<Object> = resolve_array(&prev, acro.get(b"CO").ok());
     // radio groups: group name -> (parent id, kids, default)
     let mut radios: Vec<(String, ObjectId, Vec<Object>, Option<String>, bool)> = Vec::new();
 
@@ -168,6 +213,7 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
         let required = bo(it, "required");
         let readonly = bo(it, "readonly");
         let mut flags: i64 = (readonly as i64) | ((required as i64) << 1);
+        let mut is_calc = false;
         let mut d = dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
@@ -198,6 +244,7 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
                 d.set("FT", "Btn");
                 d.set("T", pdf_text(&unique(&s(it, "name").unwrap_or_else(|| "Checkbox".into()))));
                 d.set("V", Object::Name(if checked { b"Yes".to_vec() } else { b"Off".to_vec() }));
+                d.set("DV", Object::Name(if checked { b"Yes".to_vec() } else { b"Off".to_vec() }));
                 d.set("AS", Object::Name(if checked { b"Yes".to_vec() } else { b"Off".to_vec() }));
                 d.set("AP", dictionary! { "N" => dictionary! { "Yes" => on_id, "Off" => off_id } });
                 mk.set("CA", Object::string_literal("4"));
@@ -260,10 +307,63 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
                 content.push_str(&format!("q 0.35 0.4 0.47 rg {} {} m {} {} l {} {} l f Q\n", n(w - 12.0), n(h / 2.0 + 2.5), n(w - 5.0), n(h / 2.0 + 2.5), n(w - 8.5), n(h / 2.0 - 2.5)));
                 if !val.is_empty() {
                     d.set("V", pdf_text(&val));
+                    d.set("DV", pdf_text(&val));
                     content.push_str(&format!("/Tx BMC q BT /Helv {} Tf 0 g 3 {} Td {} Tj ET Q EMC\n", n(size), n((h - size * 0.72) / 2.0), winansi_escaped(&val)));
                 }
                 let ap = form_xobject(inc, w, h, content, Some(helv));
                 d.set("AP", dictionary! { "N" => ap });
+            }
+            "listbox" => {
+                let opts: Vec<String> = it.get("options").and_then(|o| serde_json::from_value(o.clone()).ok()).unwrap_or_default();
+                let val = s(it, "value").unwrap_or_default();
+                let sel = opts.iter().position(|o| *o == val);
+                d.set("FT", "Ch");
+                d.set("T", pdf_text(&unique(&s(it, "name").unwrap_or_else(|| "List".into()))));
+                d.set("Opt", Object::Array(opts.iter().map(|o| pdf_text(o)).collect()));
+                d.set("DA", Object::string_literal(da.clone()));
+                d.set("TI", 0);
+                let lh = size * 1.25;
+                let mut content = border_ops(w, h);
+                content.push_str(&format!("/Tx BMC q 1 1 {} {} re W n\n", n(w - 2.0), n(h - 2.0)));
+                if let Some(i) = sel {
+                    d.set("V", pdf_text(&val));
+                    d.set("DV", pdf_text(&val));
+                    d.set("I", Object::Array(vec![Object::Integer(i as i64)]));
+                    content.push_str(&format!("0.6 0.757 0.855 rg 1 {} {} {} re f\n", n(h - 2.0 - lh * (i as f64 + 1.0)), n(w - 2.0), n(lh)));
+                }
+                content.push_str(&format!("BT /Helv {} Tf 0 g 3 {} Td\n", n(size), n(h - 2.0 - lh + size * 0.3)));
+                for (i, o) in opts.iter().enumerate() {
+                    if i > 0 {
+                        content.push_str(&format!("0 {} Td\n", n(-lh)));
+                    }
+                    content.push_str(&format!("{} Tj\n", winansi_escaped(o)));
+                }
+                content.push_str("ET Q EMC\n");
+                let ap = form_xobject(inc, w, h, content, Some(helv));
+                d.set("AP", dictionary! { "N" => ap });
+            }
+            "button" => {
+                let caption = s(it, "caption").filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "Button".into());
+                flags = 1 << 16; // push button: keeps no value, so never required/read-only
+                d.set("FT", "Btn");
+                d.set("T", pdf_text(&unique(&s(it, "name").unwrap_or_else(|| "Button".into()))));
+                d.set("DA", Object::string_literal(da.clone()));
+                d.set("H", "P");
+                if !bo(it, "printable") {
+                    d.set("F", 0); // shown on screen, left out of printouts
+                }
+                mk.set("BG", arr(&[0.9, 0.91, 0.94]));
+                mk.set("CA", pdf_text(&caption));
+                let tw = helv_text_width(&caption, size);
+                let content = format!(
+                    "q 0.9 0.91 0.94 rg 0 0 {} {} re f 0.55 0.6 0.68 RG 1 w 0.5 0.5 {} {} re S Q\nq BT /Helv {} Tf 0.1 0.12 0.16 rg {} {} Td {} Tj ET Q\n",
+                    n(w), n(h), n(w - 1.0), n(h - 1.0), n(size), n(((w - tw) / 2.0).max(2.0)), n((h - size * 0.72) / 2.0), winansi_escaped(&caption)
+                );
+                let ap = form_xobject(inc, w, h, content, Some(helv));
+                d.set("AP", dictionary! { "N" => ap });
+                if let Some(act) = button_action(it, pages) {
+                    d.set("A", act);
+                }
             }
             "signature" => {
                 d.set("FT", "Sig");
@@ -281,11 +381,52 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
                 d.set("FT", "Tx");
                 d.set("T", pdf_text(&unique(&s(it, "name").unwrap_or_else(|| "Text".into()))));
                 d.set("DA", Object::string_literal(da.clone()));
+                let align = match s(it, "align").as_deref() {
+                    Some("center") => 1,
+                    Some("right") => 2,
+                    _ => 0,
+                };
+                if align != 0 {
+                    d.set("Q", align);
+                }
+                // Simple calculation and number format, written as the standard
+                // Acrobat form scripts so other PDF apps work them out as well.
+                let mut aa = Dictionary::new();
+                let sources: Vec<String> = it.get("calcFields").and_then(|o| serde_json::from_value(o.clone()).ok()).unwrap_or_default();
+                let op = match s(it, "calc").as_deref() {
+                    Some("sum") => Some("SUM"),
+                    Some("product") => Some("PRD"),
+                    Some("average") => Some("AVG"),
+                    Some("min") => Some("MIN"),
+                    Some("max") => Some("MAX"),
+                    _ => None,
+                };
+                if let (Some(op), false) = (op, sources.is_empty()) {
+                    let list = sources.iter().map(|x| js_quote(x)).collect::<Vec<_>>().join(", ");
+                    aa.set("C", js_action(&format!("AFSimple_Calculate(\"{op}\", new Array({list}));")));
+                    flags |= 1; // worked out, not typed
+                    is_calc = true;
+                }
+                if let Some(dec) = it.get("decimals").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|x| x.parse().ok()))).filter(|d| *d <= 10) {
+                    aa.set("F", js_action(&format!("AFNumber_Format({dec}, 1, 0, 0, \"\", true);")));
+                    aa.set("K", js_action(&format!("AFNumber_Keystroke({dec}, 1, 0, 0, \"\", true);")));
+                }
+                if !aa.is_empty() {
+                    d.set("AA", aa);
+                }
                 let mut content = border_ops(w, h);
                 if !val.is_empty() {
                     d.set("V", pdf_text(&val));
+                    d.set("DV", pdf_text(&val));
                     let y = if multiline { h - size - 2.0 } else { (h - size * 0.72) / 2.0 };
-                    content.push_str(&format!("/Tx BMC q BT /Helv {} Tf 0 g 3 {} Td {} Tj ET Q EMC\n", n(size), n(y), winansi_escaped(val.lines().next().unwrap_or(""))));
+                    let first = val.lines().next().unwrap_or("");
+                    let tw = helv_text_width(first, size);
+                    let x = match align {
+                        1 => ((w - tw) / 2.0).max(3.0),
+                        2 => (w - tw - 3.0).max(3.0),
+                        _ => 3.0,
+                    };
+                    content.push_str(&format!("/Tx BMC q BT /Helv {} Tf 0 g {} {} Td {} Tj ET Q EMC\n", n(size), n(x), n(y), winansi_escaped(first)));
                 } else {
                     content.push_str("/Tx BMC EMC\n");
                 }
@@ -299,6 +440,9 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
         d.set("MK", mk);
         let id = inc.new_document.add_object(d);
         fields.push(Object::Reference(id));
+        if is_calc {
+            calc_order.push(Object::Reference(id));
+        }
         widgets.push((page, id));
     }
     for (group, pid, kids, default, required) in radios {
@@ -310,13 +454,14 @@ pub fn write_fields(inc: &mut IncrementalDocument, items: &[&Value], mats: &Hash
             "Kids" => Object::Array(kids),
             "V" => Object::Name(default.clone().unwrap_or_else(|| "Off".into()).into_bytes()),
         };
-        if default.is_none() {
-            parent.set("DV", Object::Name(b"Off".to_vec()));
-        }
+        parent.set("DV", Object::Name(default.clone().unwrap_or_else(|| "Off".into()).into_bytes()));
         inc.new_document.objects.insert(pid, Object::Dictionary(parent));
         fields.push(Object::Reference(pid));
     }
     acro.set("Fields", Object::Array(fields));
+    if !calc_order.is_empty() {
+        acro.set("CO", Object::Array(calc_order));
+    }
     let acro_id = inc.new_document.add_object(acro);
     inc.opt_clone_object_to_new_document(catalog_id)?;
     inc.new_document.get_dictionary_mut(catalog_id)?.set("AcroForm", acro_id);

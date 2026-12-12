@@ -72,6 +72,7 @@ class DocTab {
     if (!opts.keepForms) this.formRev++;
     this.dirty = true;
     if (pages === 'structure') {
+      this.logicRev = (this.logicRev ?? 0) + 1;
       this.info = await bridge.call('info', { doc: this.id });
       this.viewer.reload();
       this.overlay.renderAll();
@@ -117,6 +118,7 @@ class DocTab {
     this.info = info;
     this.rev++;
     this.formRev++;
+    this.logicRev = (this.logicRev ?? 0) + 1;
     if (structural) this.viewer.reload();
     else this.viewer.invalidate();
     this.overlay.deselect();
@@ -297,6 +299,8 @@ const RIBBONS = [
       { k: 'f-check', label: 'Checkbox', icon: 'checkbox', tool: 'field-checkbox' },
       { k: 'f-radio', label: 'Radio button', icon: 'radio', tool: 'field-radio' },
       { k: 'f-drop', label: 'Dropdown', icon: 'dropdown', tool: 'field-dropdown' },
+      { k: 'f-listbox', label: 'List box', icon: 'listbox', tool: 'field-listbox' },
+      { k: 'f-button', label: 'Button', icon: 'pushbutton', tool: 'field-button' },
       { k: 'f-sig', label: 'Signature field', icon: 'sigfield', tool: 'field-signature' },
       '|',
       { k: 'f-list', label: 'All fields', icon: 'fields', act: (t) => structure.manageFields(t) },
@@ -359,7 +363,7 @@ const RIBBONS = [
     ],
   },
 ];
-const TEXT_BLOCKING = new Set(['pen', 'marker', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'note', 'stamp', 'text', 'check', 'cross', 'dot', 'date', 'whiteout', 'redact', 'place-image', 'eraser', 'edit', 'addtext', 'fill', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-signature']);
+const TEXT_BLOCKING = new Set(['pen', 'marker', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'note', 'stamp', 'text', 'check', 'cross', 'dot', 'date', 'whiteout', 'redact', 'place-image', 'eraser', 'edit', 'addtext', 'fill', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-listbox', 'field-button', 'field-signature']);
 
 // ===================================================================== chrome rendering
 function renderTabs() {
@@ -465,7 +469,7 @@ function setTool(t, tool, quiet) {
   for (const p of t.viewer.pages) p.layers.querySelector('svg.overlay')?.classList.toggle('drawing', t.overlay.isDrawingTool());
   t.viewer.el.style.cursor = tool === 'hand' ? 'grab' : '';
   if (!quiet) {
-    const hints = { link: 'Drag a box over the text or image that should become a link', 'field-text': 'Click or drag on the page to place a text field', 'field-checkbox': 'Click where the checkbox should go', 'field-radio': 'Click to place each option; options placed one after another form one group', 'field-dropdown': 'Click or drag to place a dropdown list', 'field-signature': 'Drag a box where the signer should sign', 'measure-distance': 'Drag to measure a distance', 'measure-perimeter': 'Click each point; double-click or press Enter to finish', 'measure-area': 'Click each corner; click the first point, double-click or press Enter to finish', highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
+    const hints = { link: 'Drag a box over the text or image that should become a link', 'field-text': 'Click or drag on the page to place a text field', 'field-checkbox': 'Click where the checkbox should go', 'field-radio': 'Click to place each option; options placed one after another form one group', 'field-dropdown': 'Click or drag to place a dropdown list', 'field-listbox': 'Click or drag to place a list box', 'field-button': 'Click or drag to place a button, then choose what it does', 'field-signature': 'Drag a box where the signer should sign', 'measure-distance': 'Drag to measure a distance', 'measure-perimeter': 'Click each point; double-click or press Enter to finish', 'measure-area': 'Click each corner; click the first point, double-click or press Enter to finish', highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
     if (hints[tool]) toast(hints[tool], '', 2200);
   }
   renderRibbon();
@@ -1129,6 +1133,7 @@ app.onItemsChanged = (t) => {
 };
 app.speak = (text) => bridge.speak(text);
 app.signField = (t, page, rect) => sign.digitalSign(t, { page, rect });
+app.printDoc = (t) => tools.print(t);
 app.sidebarRefresh = sidebarRefresh;
 app.refreshChrome = refreshChrome;
 app.closeTab = closeTab;

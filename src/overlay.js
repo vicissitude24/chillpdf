@@ -32,9 +32,9 @@ export const TOOL_DEFAULTS = {
   'redact-text': {},
 };
 const MARKUP = new Set(['highlight', 'underline', 'strikeout', 'squiggly', 'redact-text']);
-const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact', 'measure-distance', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-signature']);
-const FIELD_SIZE = { text: [180, 22], checkbox: [16, 16], radio: [16, 16], dropdown: [160, 22], signature: [200, 50] };
-export const FIELD_LABEL = { text: 'Text', checkbox: 'Checkbox', radio: 'Option', dropdown: 'Dropdown', signature: 'Signature' };
+const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact', 'measure-distance', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-listbox', 'field-button', 'field-signature']);
+const FIELD_SIZE = { text: [180, 22], checkbox: [16, 16], radio: [16, 16], dropdown: [160, 22], listbox: [160, 70], button: [110, 26], signature: [200, 50] };
+export const FIELD_LABEL = { text: 'Text', checkbox: 'Checkbox', radio: 'Option', dropdown: 'Dropdown', listbox: 'List', button: 'Button', signature: 'Signature' };
 const POLY_TOOLS = new Set(['measure-perimeter', 'measure-area']);
 const CSS_FONT = (fam) => {
   const f = (fam || '').toLowerCase();
@@ -338,10 +338,15 @@ export class Overlay {
           }
           const t = el('text', { x: r.x + r.w + 3, y: r.y + r.h * 0.72, fill: '#1d4ed8', 'font-family': 'Helvetica, Arial, sans-serif', 'font-size': 7 }, g);
           t.textContent = it.kind === 'radio' ? `${it.name} · ${it.export || ''}` : it.name;
+        } else if (it.kind === 'button') {
+          const fs = Math.min(10, Math.max(6, r.h * 0.45));
+          const t = el('text', { x: r.x + r.w / 2, y: r.y + r.h / 2 + fs * 0.35, fill: '#1d4ed8', 'text-anchor': 'middle', 'font-family': 'Helvetica, Arial, sans-serif', 'font-size': fs, 'font-weight': 700 }, g);
+          t.textContent = it.caption || 'Button';
         } else {
           const fs = Math.min(9, Math.max(6, r.h * 0.5));
           const t = el('text', { x: r.x + 4, y: r.y + Math.min(r.h / 2 + fs * 0.35, fs + 3), fill: '#1d4ed8', 'font-family': 'Helvetica, Arial, sans-serif', 'font-size': fs, 'font-weight': 700 }, g);
-          t.textContent = `${it.name}${it.required ? ' *' : ''}${it.kind === 'dropdown' ? '  ▾' : it.kind === 'signature' ? '  ✍' : ''}`;
+          const calc = it.kind === 'text' && it.calc && it.calc !== 'none';
+          t.textContent = `${it.name}${it.required ? ' *' : ''}${it.kind === 'dropdown' ? '  ▾' : it.kind === 'listbox' ? '  ☰' : it.kind === 'signature' ? '  ✍' : calc ? '  Σ' : ''}`;
         }
         break;
       }
@@ -1024,7 +1029,8 @@ export class Overlay {
         it.name = last ? last.name : 'Choice';
         it.export = `Option ${same.filter((i) => i.name === it.name).length + 1}`;
       }
-      if (kind === 'dropdown') it.options = ['Option 1', 'Option 2', 'Option 3'];
+      if (kind === 'dropdown' || kind === 'listbox') it.options = ['Option 1', 'Option 2', 'Option 3'];
+      if (kind === 'button') Object.assign(it, { caption: 'Button', action: 'none', target: '', printable: false });
       if (kind === 'checkbox' || kind === 'radio') {
         // keep toggle boxes square when dragged
         const side = Math.max(rect.w, rect.h);

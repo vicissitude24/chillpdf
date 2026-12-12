@@ -147,8 +147,17 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
         // ---------- forms
         "fields" => json!(e.form_fields(doc()?, page()?)?),
         "set_field" => {
-            e.set_field(doc()?, page()?, arg(a, "annot")?, opt::<String>(a, "value").as_deref(), opt(a, "checked"))?;
-            json!(null)
+            let d = doc()?;
+            e.set_field(d, page()?, arg(a, "annot")?, opt::<String>(a, "value").as_deref(), opt(a, "checked"))?;
+            let calcs: Vec<crate::forms::Calc> = opt(a, "calcs").unwrap_or_default();
+            json!(e.recalc(d, &calcs)?)
+        }
+        "form_logic" => json!(e.form_logic(doc()?)?),
+        "press_button" => {
+            let d = doc()?;
+            e.press_button(d, page()?, arg(a, "annot")?)?;
+            let calcs: Vec<crate::forms::Calc> = opt(a, "calcs").unwrap_or_default();
+            json!(e.recalc(d, &calcs)?)
         }
         "delete_field" => {
             e.delete_field(doc()?, page()?, arg(a, "annot")?)?;

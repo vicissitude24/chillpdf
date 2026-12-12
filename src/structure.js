@@ -22,6 +22,23 @@ export async function fieldProps(t, it) {
     fields.push({ name: 'value', label: 'Default value (optional)', value: it.value || '' });
     fields.push({ type: 'row', fields: [{ name: 'size', label: 'Font size', type: 'number', value: it.size || 10, attrs: 'min="6" max="36"' }] });
     fields.push({ name: 'multiline', label: 'Multiple lines', type: 'check', value: !!it.multiline });
+    fields.push({ name: 'align', label: 'Text alignment', type: 'select', value: it.align || 'left', options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Centre' }, { value: 'right', label: 'Right' }] });
+    fields.push({ name: 'decimals', label: 'Number format', type: 'select', value: it.decimals ?? '', options: [{ value: '', label: 'Any text' }, { value: '0', label: 'Number, no decimals (12)' }, { value: '1', label: 'Number, 1 decimal (12.5)' }, { value: '2', label: 'Number, 2 decimals (12.50)' }, { value: '3', label: 'Number, 3 decimals (12.500)' }] });
+    const others = [...new Set(t.items.filter((o) => o.type === 'field' && o !== it && ['text', 'dropdown', 'listbox', 'checkbox', 'radio'].includes(o.kind)).map((o) => o.name))];
+    fields.push({ name: 'calc', label: 'Value', type: 'select', value: it.calc || 'none', options: [{ value: 'none', label: 'Typed in by the person filling the form' }, { value: 'sum', label: 'Worked out: sum (+) of other fields' }, { value: 'product', label: 'Worked out: product (×) of other fields' }, { value: 'average', label: 'Worked out: average of other fields' }, { value: 'min', label: 'Worked out: smallest of other fields' }, { value: 'max', label: 'Worked out: largest of other fields' }] });
+    fields.push({ name: 'calcFields', label: 'Fields to work it out from (one field name per line)', type: 'textarea', rows: 3, value: (it.calcFields || []).join('\n'), hint: others.length ? `New fields on this document: ${others.join(', ')}` : 'Add the other fields first, then list their names here.' });
+  }
+  if (k === 'listbox') {
+    fields.push({ name: 'options', label: 'Choices (one per line)', type: 'textarea', rows: 6, value: (it.options || []).join('\n') });
+    fields.push({ name: 'value', label: 'Default choice (optional)', value: it.value || '' });
+    fields.push({ type: 'row', fields: [{ name: 'size', label: 'Font size', type: 'number', value: it.size || 10, attrs: 'min="6" max="36"' }] });
+  }
+  if (k === 'button') {
+    fields.push({ name: 'caption', label: 'Text on the button', value: it.caption || 'Button' });
+    fields.push({ name: 'action', label: 'When pressed', type: 'select', value: it.action || 'none', options: [{ value: 'none', label: 'Do nothing' }, { value: 'reset', label: 'Clear the form' }, { value: 'print', label: 'Print the document' }, { value: 'url', label: 'Open a web address' }, { value: 'page', label: 'Go to a page' }, { value: 'submit', label: 'Send the form (e-mail or web address)' }] });
+    fields.push({ name: 'target', label: 'Web address, page number or e-mail address', value: it.target || '', hint: 'Needed for “Open a web address”, “Go to a page” and “Send the form”.' });
+    fields.push({ name: 'printable', label: 'Show the button on printouts', type: 'check', value: !!it.printable });
+    fields.push({ type: 'row', fields: [{ name: 'size', label: 'Font size', type: 'number', value: it.size || 10, attrs: 'min="6" max="36"' }] });
   }
   if (k === 'checkbox') fields.push({ name: 'checked', label: 'Ticked by default', type: 'check', value: !!it.checked });
   if (k === 'radio') {
@@ -32,16 +49,42 @@ export async function fieldProps(t, it) {
     fields.push({ name: 'options', label: 'Choices (one per line)', type: 'textarea', rows: 5, value: (it.options || []).join('\n') });
     fields.push({ name: 'value', label: 'Default choice (optional)', value: it.value || '' });
   }
-  if (k !== 'signature') {
+  if (k !== 'signature' && k !== 'button') {
     fields.push({ name: 'required', label: 'Required', type: 'check', value: !!it.required });
     fields.push({ name: 'readonly', label: 'Read-only', type: 'check', value: !!it.readonly });
   }
-  const r = await formBox(`${{ text: 'Text field', checkbox: 'Checkbox', radio: 'Radio option', dropdown: 'Dropdown', signature: 'Signature field' }[k]} properties`, fields, 'Apply');
+  const r = await formBox(`${{ text: 'Text field', checkbox: 'Checkbox', radio: 'Radio option', dropdown: 'Dropdown', listbox: 'List box', button: 'Button', signature: 'Signature field' }[k]} properties`, fields, 'Apply');
   if (!r) return;
   if (!r.name.trim()) return toast('A field needs a name', 'err');
+  if (r.name.includes('.')) return toast('A field name cannot contain a full stop', 'err');
+  let calcFields = [];
+  if (k === 'text') {
+    calcFields = r.calcFields.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (r.calc !== 'none' && !calcFields.length) return toast('List the fields this value is worked out from', 'err');
+    if (r.calc !== 'none' && calcFields.includes(r.name.trim())) return toast('A field cannot be worked out from itself', 'err');
+    if (r.calc !== 'none' && !t.info.has_form) {
+      const known = new Set(t.items.filter((o) => o.type === 'field').map((o) => o.name));
+      const missing = calcFields.filter((n) => !known.has(n));
+      if (missing.length) toast(`No field named ${missing.join(', ')} yet — add it or correct the name`, '', 5000);
+    }
+  }
+  if (k === 'button') {
+    const tg = r.target.trim();
+    if (['url', 'submit'].includes(r.action) && !tg) return toast('Enter the address the button should use', 'err');
+    if (r.action === 'url' && !/^(https?:\/\/|mailto:)/i.test(tg)) return toast('A web address starts with https://', 'err');
+    if (r.action === 'submit' && !/^https?:\/\//i.test(tg) && !/^(mailto:)?[^\s@]+@[^\s@]+$/i.test(tg)) return toast('Enter an e-mail address or a web address starting with https://', 'err');
+    if (r.action === 'page' && !(Number(tg) >= 1 && Number(tg) <= t.info.pages.length)) return toast(`Enter a page number from 1 to ${t.info.pages.length}`, 'err');
+  }
   t.overlay.change(() => {
     Object.assign(it, { ...r, name: r.name.trim() });
-    if (k === 'dropdown') it.options = r.options.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (k === 'dropdown' || k === 'listbox') it.options = r.options.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (k === 'text') {
+      it.calcFields = calcFields;
+      if (r.decimals === '') delete it.decimals;
+      else it.decimals = Number(r.decimals);
+      if (r.calc !== 'none') it.readonly = true;
+    }
+    if (k === 'button') it.target = r.target.trim();
     if (k === 'radio' && r.checked) for (const o of t.items) if (o !== it && o.type === 'field' && o.kind === 'radio' && o.name === it.name) o.checked = false;
   });
   t.overlay.showCtx();
@@ -225,6 +268,7 @@ export async function afterFieldSave(t, path) {
   t.info = info;
   t.rev++;
   t.formRev++;
+  t.logicRev = (t.logicRev ?? 0) + 1;
   t.outline = null;
   t.outlineEdited = false;
   t.overlay.deselect();

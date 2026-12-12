@@ -1,7 +1,7 @@
 // Edit layer (1:1 object editing of existing PDF content) and form-filling layer.
 // Author: Jorge Maravilla
 import * as bridge from './bridge.js';
-import { h, esc, toast, toastErr } from './ui.js';
+import { h, esc, toast, toastErr, confirmBox, modal } from './ui.js';
 import { icon } from './icons.js';
 import { settings } from './store.js';
 
@@ -513,10 +513,26 @@ export class FormLayer {
     for (const p of this.viewer.pages) p.layers.querySelector('.formlayer')?.remove();
     if (on) for (const p of this.viewer.pages) if (p.img) this.ensure(p);
   }
+  /** Calculations and button actions of this form (read once, again after the document's structure changes). */
+  logic() {
+    const rev = this.tab.logicRev ?? 0;
+    if (!this._logic || this._logicRev !== rev) {
+      this._logicRev = rev;
+      this._logic = bridge.call('form_logic', { doc: this.tab.id }).catch(() => ({ calcs: [], buttons: {}, scripts: 0 }));
+      this._logic.then((l) => {
+        if (l.scripts && this.active) toast(`This form has ${l.scripts} script${l.scripts > 1 ? 's' : ''} that ChillPDF does not run. Simple totals still update.`, '', 6000);
+      });
+    }
+    return this._logic;
+  }
+  rebuild() {
+    for (const p of this.viewer.pages) p.layers.querySelector('.formlayer')?.remove();
+    if (this.active) for (const p of this.viewer.pages) if (p.img) this.ensure(p);
+  }
   async ensure(p) {
     const ex = p.layers.querySelector('.formlayer');
     if (ex && ex.dataset.rev === String(this.tab.formRev ?? 0)) return;
-    const fields = await bridge.call('fields', { doc: this.tab.id, page: p.i }).catch(() => []);
+    const [fields, logic] = await Promise.all([bridge.call('fields', { doc: this.tab.id, page: p.i }).catch(() => []), this.logic()]);
     if (!this.active) return;
     p.layers.querySelector('.formlayer')?.remove();
     if (!fields.length) return;
@@ -532,23 +548,91 @@ export class FormLayer {
       } else if (f.kind === 'checkbox' || f.kind === 'radio') {
         inp = h(`<input class="ff" type="checkbox" ${f.checked ? 'checked' : ''}>`);
         inp.onchange = () => this.set(p, f, { checked: inp.checked });
-      } else if (f.kind === 'combo' || f.kind === 'list') {
+      } else if (f.kind === 'list') {
+        inp = h(`<select class="ff fflist" size="${Math.max(2, f.options.length)}">${f.options.map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`);
+        inp.onchange = () => this.set(p, f, { value: inp.value });
+      } else if (f.kind === 'combo') {
         inp = h(`<select class="ff">${['', ...f.options].map((o) => `<option ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`);
         inp.onchange = () => this.set(p, f, { value: inp.value });
+      } else if (f.kind === 'button') {
+        inp = h('<button class="ff ffbtn" type="button"></button>');
+        inp.onclick = () => this.press(p, f, logic.buttons?.[f.name]);
       } else if (f.kind === 'signature') {
         inp = h(`<button class="ff" style="font-size:${fs}px;cursor:pointer">✍ Sign here</button>`);
         inp.onclick = () => this.app.signField?.(this.tab, p.i, f.rect);
       } else continue;
       inp.title = f.tooltip || f.name;
-      if (f.readonly) inp.disabled = true;
-      Object.assign(inp.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px`, fontSize: `${fs}px` });
+      inp.dataset.name = f.name;
+      inp.dataset.kind = f.kind;
+      if (f.readonly && f.kind !== 'button') inp.disabled = true;
+      Object.assign(inp.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px`, fontSize: `${f.kind === 'list' ? Math.min(fs, 11) : fs}px` });
       layer.appendChild(inp);
     }
     p.layers.appendChild(layer);
   }
   async set(p, f, v) {
     try {
-      await this.tab.engineOp(() => bridge.call('set_field', { doc: this.tab.id, page: p.i, annot: f.annot, ...v }), [p.i], { keepForms: true });
+      const { calcs } = await this.logic();
+      const res = await this.tab.engineOp(() => bridge.call('set_field', { doc: this.tab.id, page: p.i, annot: f.annot, ...v, calcs }), [p.i], { keepForms: true });
+      if (f.kind === 'radio' && v.checked) {
+        // the other options of the group switch off
+        for (const o of this.inputs(f.name)) if (o.dataset.kind === 'radio' && !(o.style.left === `${f.rect.x}px` && o.style.top === `${f.rect.y}px`)) o.checked = false;
+      }
+      this.applyRecalc(res, p.i);
+    } catch (e) {
+      toastErr(e);
+    }
+  }
+  inputs(name) {
+    return [...this.viewer.el.querySelectorAll('.formlayer .ff')].filter((x) => x.dataset.name === name);
+  }
+  /** Show freshly worked-out values and repaint the pages they sit on. */
+  applyRecalc(res, donePage) {
+    if (!res) return;
+    for (const [name, value] of Object.entries(res.values || {})) for (const inp of this.inputs(name)) if ('value' in inp) inp.value = value;
+    const pages = (res.pages || []).filter((i) => i !== donePage);
+    if (pages.length) this.viewer.invalidate(pages);
+  }
+  /** A push button was pressed: run its action the way a desktop viewer would. */
+  async press(p, f, act) {
+    const t = this.tab;
+    try {
+      switch (act?.kind) {
+        case 'reset': {
+          if (!(await confirmBox('Clear the form?', 'Every field goes back to its starting value. You can undo this.', 'Clear form'))) return;
+          const { calcs } = await this.logic();
+          await t.engineOp(() => bridge.call('press_button', { doc: t.id, page: p.i, annot: f.annot, calcs }), undefined, { keepForms: true });
+          this.rebuild();
+          break;
+        }
+        case 'print':
+          return this.app.printDoc?.(t);
+        case 'uri':
+          return act.url ? this.app.followLink?.(t, { url: act.url }) : undefined;
+        case 'goto':
+          if (act.page != null) t.viewer.goto(act.page, true);
+          break;
+        case 'named': {
+          const cur = t.viewer.cur;
+          const last = t.info.pages.length - 1;
+          const to = { NextPage: Math.min(cur + 1, last), PrevPage: Math.max(cur - 1, 0), FirstPage: 0, LastPage: last }[act.name];
+          if (to != null) t.viewer.goto(to, true);
+          else toast('ChillPDF cannot run this button’s action');
+          break;
+        }
+        case 'submit': {
+          const url = act.url || '';
+          if (/^mailto:/i.test(url)) {
+            if (await confirmBox('Send this form by e-mail?', `<div class="small">ChillPDF opens your mail app addressed to <b>${esc(url.replace(/^mailto:/i, '').split('?')[0])}</b>.<br><br>The form is <b>not attached automatically</b>: save it first, then attach the saved file to the message.</div>`, 'Open mail app')) bridge.openExternal(url);
+          } else await modal({ title: 'Sending online is not supported', body: h(`<div class="small">This button sends the form to a web address${url ? ` (<span style="word-break:break-all">${esc(url)}</span>)` : ''}. ChillPDF does not submit forms online.<br><br>Save the filled form and send the file yourself.</div>`) });
+          break;
+        }
+        case 'script':
+          toast('This button runs a script, which ChillPDF does not support');
+          break;
+        default:
+          toast('This button has no action ChillPDF can run');
+      }
     } catch (e) {
       toastErr(e);
     }

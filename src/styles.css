@@ -171,6 +171,10 @@ label.check input { width: 17px; height: 17px; accent-color: var(--brand); flex:
 .formlayer { position: absolute; inset: 0; z-index: 6; pointer-events: none; }
 .formlayer .ff { position: absolute; pointer-events: all; background: #e6efff; border: 1px solid rgba(37,99,235,.35); border-radius: 2px; padding: 0 3px; color: #111; outline: none; font-family: Helvetica, Arial, sans-serif; }
 .formlayer .ff:focus { background: #fff; border-color: #2563eb; }
+.formlayer .ffbtn { background: transparent; border-color: transparent; cursor: pointer; padding: 0; }
+.formlayer .ffbtn:hover, .formlayer .ffbtn:focus { background: rgba(37,99,235,.14); border-color: #2563eb; }
+.formlayer .fflist { padding: 0; overflow-y: auto; }
+.formlayer .fflist option { padding: 1px 3px; }
 .formlayer input[type=checkbox].ff, .formlayer input[type=radio].ff { margin: 0; padding: 0; accent-color: #2563eb; }
 .editlayer { position: absolute; inset: 0; z-index: 7; }
 .editlayer .ob { position: absolute; border: 1px dashed transparent; cursor: pointer; border-radius: 1px; }

@@ -123,6 +123,8 @@ const P = {
   checkbox: 'M4 4h16v16H4zM8 12l3 3 5-6',
   radio: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
   dropdown: 'M3 7h18v10H3zM15 7v10M17 11l1.5 2 1.5-2',
+  listbox: 'M3 4h18v16H3zM6 8h9M6 12h9M6 16h9M18 4v16',
+  pushbutton: 'M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM8 12h8',
   sigfield: 'M3 17h18M5 13c2-5 4-7 5-6s-2 6-1 7 3-4 4-3-1 2 0 2 2-1 4-1',
   fields: 'M4 5h16M4 12h16M4 19h16M4 5v.01M4 12v.01M4 19v.01',
   scale: 'M3 17h18M5 17v-4M9 17v-2M13 17v-4M17 17v-2M21 17v-4M8 9l4-4 4 4',
