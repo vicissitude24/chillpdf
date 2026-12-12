@@ -28,6 +28,8 @@ pub struct ExportOpts {
     pub meta: HashMap<String, String>,
     #[serde(default)]
     pub author: String,
+    /// replacement bookmark tree [{title, page, children}] (None = keep existing)
+    pub outline: Option<Vec<Value>>,
     /// when the document was opened with a password, re-apply it (default true)
     pub keep_password: Option<bool>,
 }
@@ -137,7 +139,7 @@ impl Engine {
                 meta.insert("Author".into(), o.author.clone());
             }
         }
-        if !annotations.is_empty() || !meta.is_empty() {
+        if !annotations.is_empty() || !meta.is_empty() || o.outline.is_some() {
             let mut mats: HashMap<i32, Mat> = HashMap::new();
             for it in &annotations {
                 let p = it.get("page").and_then(|p| p.as_i64()).unwrap_or(0) as i32;
@@ -145,7 +147,7 @@ impl Engine {
                     v.insert(self.page_info(doc, p)?.m);
                 }
             }
-            bytes = annots::write_annotations(bytes, &annotations, &mats, if o.author.is_empty() { "ChillPDF user" } else { &o.author }, &meta)?;
+            bytes = annots::write_annotations(bytes, &annotations, &mats, if o.author.is_empty() { "ChillPDF user" } else { &o.author }, &meta, o.outline.as_deref())?;
         }
 
         // 4a. flatten everything

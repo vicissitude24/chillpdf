@@ -135,6 +135,23 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             e.set_field(doc()?, page()?, arg(a, "annot")?, opt::<String>(a, "value").as_deref(), opt(a, "checked"))?;
             json!(null)
         }
+        "delete_field" => {
+            e.delete_field(doc()?, page()?, arg(a, "annot")?)?;
+            json!(null)
+        }
+        // Replace the live document with a saved file (after a save that changed structure).
+        "reload" => {
+            let d = doc()?;
+            let bytes = std::fs::read(arg::<String>(a, "path")?)?;
+            e.replace_bytes(d, bytes)?;
+            let info = e.info(d)?;
+            let dd = e.doc(d)?;
+            dd.undo.clear();
+            dd.redo.clear();
+            dd.modified = false;
+            dd.had_signatures = info.signatures > 0;
+            json!(e.info(d)?)
+        }
         // ---------- pages
         "insert_blank" => {
             e.insert_blank(doc()?, arg(a, "at")?, opt(a, "w").unwrap_or(595.28), opt(a, "h").unwrap_or(841.89))?;

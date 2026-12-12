@@ -16,6 +16,9 @@ import * as sign from './sign.js';
 import * as organizer from './organizer.js';
 import * as drive from './drive.js';
 import * as view from './view.js';
+import * as structure from './structure.js';
+import * as compare from './compare.js';
+import * as batch from './batch.js';
 
 applyTheme();
 const app = {
@@ -83,7 +86,10 @@ class DocTab {
     const e = this.history.pop();
     if (!e) return;
     if (e.type === 'overlay') this.overlay.restore(e.before);
-    else {
+    else if (e.type === 'outline') {
+      this.outline = JSON.parse(e.before);
+      sidebarRefresh(this);
+    } else {
       const r = await bridge.call('undo', { doc: this.id });
       this.items = JSON.parse(e.itemsBefore);
       await this.afterEngineHistory(r.info);
@@ -95,7 +101,10 @@ class DocTab {
     const e = this.future.pop();
     if (!e) return;
     if (e.type === 'overlay') this.overlay.restore(e.after);
-    else {
+    else if (e.type === 'outline') {
+      this.outline = JSON.parse(e.after);
+      sidebarRefresh(this);
+    } else {
       const r = await bridge.call('redo', { doc: this.id });
       this.items = JSON.parse(e.itemsAfter);
       await this.afterEngineHistory(r.info);
@@ -166,6 +175,7 @@ const RIBBONS = [
       { k: 'speak', label: 'Read aloud', icon: 'speak', act: (t) => tools.readAloud(t) },
       { k: 'sidebar', label: 'Panel', icon: 'sidebar', desktop: true, act: () => toggleSidebar() },
       '|',
+      { k: 'compare', label: 'Compare', icon: 'compare', act: (t) => compare.open(t) },
       { k: 'print', label: 'Print', icon: 'print', act: (t) => tools.print(t) },
       { k: 'share', label: 'Share', icon: 'share', act: (t) => tools.shareDoc(t) },
       { k: 'drive-save', label: 'Save to Drive', icon: 'drive', act: (t) => drive.saveToDrive(t) },
@@ -240,6 +250,9 @@ const RIBBONS = [
       { k: 'addimage', label: 'Add image', icon: 'image', act: (t) => tools.addImage(t) },
       { k: 'whiteout', label: 'Whiteout', icon: 'whiteout', tool: 'whiteout' },
       '|',
+      { k: 'link', label: 'Link', icon: 'link', tool: 'link' },
+      { k: 'bookmark', label: 'Bookmark', icon: 'bookmark', act: (t) => structure.addBookmark(t).then(() => showSidebarTab('outline')) },
+      '|',
       { k: 'watermark', label: 'Watermark', icon: 'watermark', act: (t) => tools.watermark(t) },
       { k: 'header', label: 'Header & footer', icon: 'header', act: (t) => tools.headerFooter(t) },
       { k: 'numbers', label: 'Page numbers', icon: 'numbers', act: (t) => tools.pageNumbers(t) },
@@ -267,6 +280,24 @@ const RIBBONS = [
       { k: 'verify', label: 'Verify signatures', icon: 'verify', act: (t) => sign.verifyPanel(t) },
       { k: 'ids', label: 'Digital IDs', icon: 'key', act: () => sign.manageIds() },
       { k: 'request', label: 'Request signature', icon: 'send', act: (t) => drive.requestSignature(t) },
+    ],
+  },
+  {
+    key: 'form',
+    label: 'Form',
+    mobile: null, // on phones these tools appear in the "Sign" strip
+    mobileIcon: 'form',
+    items: [
+      { k: 'fill', label: 'Fill form', icon: 'form', tool: 'fill' },
+      { k: 'select', label: 'Select', icon: 'pointer', tool: 'select' },
+      '|',
+      { k: 'f-text', label: 'Text field', icon: 'textfield', tool: 'field-text' },
+      { k: 'f-check', label: 'Checkbox', icon: 'checkbox', tool: 'field-checkbox' },
+      { k: 'f-radio', label: 'Radio button', icon: 'radio', tool: 'field-radio' },
+      { k: 'f-drop', label: 'Dropdown', icon: 'dropdown', tool: 'field-dropdown' },
+      { k: 'f-sig', label: 'Signature field', icon: 'sigfield', tool: 'field-signature' },
+      '|',
+      { k: 'f-list', label: 'All fields', icon: 'fields', act: (t) => structure.manageFields(t) },
     ],
   },
   {
@@ -311,6 +342,7 @@ const RIBBONS = [
     mobile: 'Convert',
     mobileIcon: 'convert',
     items: [
+      { k: 'batch', label: 'Batch', icon: 'batch', act: () => batch.open() },
       { k: 'ocr', label: 'OCR', icon: 'ocr', act: (t) => tools.ocr(t) },
       { k: 'compress', label: 'Compress', icon: 'compress', act: (t) => tools.compress(t) },
       '|',
@@ -323,7 +355,7 @@ const RIBBONS = [
     ],
   },
 ];
-const TEXT_BLOCKING = new Set(['pen', 'marker', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'note', 'stamp', 'text', 'check', 'cross', 'dot', 'date', 'whiteout', 'redact', 'place-image', 'eraser', 'edit', 'addtext', 'fill']);
+const TEXT_BLOCKING = new Set(['pen', 'marker', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'note', 'stamp', 'text', 'check', 'cross', 'dot', 'date', 'whiteout', 'redact', 'place-image', 'eraser', 'edit', 'addtext', 'fill', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-signature']);
 
 // ===================================================================== chrome rendering
 function renderTabs() {
@@ -382,7 +414,8 @@ function renderRibbon() {
     group.appendChild(mkTool(t, it));
   }
   // phones: the View strip also carries the page-display tools
-  const stripItems = bridge.isMobile && def.key === 'home' ? [...def.items, ...RIBBONS.find((r) => r.key === 'view').items] : def.items;
+  const extra = { home: 'view', sign: 'form' }[def.key];
+  const stripItems = bridge.isMobile && extra ? [...def.items, ...RIBBONS.find((r) => r.key === extra).items] : def.items;
   const seen = new Set();
   for (const it of stripItems) {
     if (it === '|' || it.desktop || seen.has(it.label)) continue;
@@ -408,7 +441,7 @@ function mkTool(t, it) {
 
 function switchRibbon(t, key) {
   t.ribbon = key;
-  const defaults = { home: 'hand', view: 'hand', comment: 'select', edit: 'edit', sign: t.info.has_form ? 'fill' : 'select', pages: t.tool, protect: 'select', convert: t.tool };
+  const defaults = { home: 'hand', view: 'hand', comment: 'select', edit: 'edit', sign: t.info.has_form ? 'fill' : 'select', form: 'select', pages: t.tool, protect: 'select', convert: t.tool };
   if (key === 'pages' && bridge.isMobile) {
     renderRibbon();
     return organizer.open(t, app);
@@ -428,7 +461,7 @@ function setTool(t, tool, quiet) {
   for (const p of t.viewer.pages) p.layers.querySelector('svg.overlay')?.classList.toggle('drawing', t.overlay.isDrawingTool());
   t.viewer.el.style.cursor = tool === 'hand' ? 'grab' : '';
   if (!quiet) {
-    const hints = { 'measure-distance': 'Drag to measure a distance', 'measure-perimeter': 'Click each point; double-click or press Enter to finish', 'measure-area': 'Click each corner; click the first point, double-click or press Enter to finish', highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
+    const hints = { link: 'Drag a box over the text or image that should become a link', 'field-text': 'Click or drag on the page to place a text field', 'field-checkbox': 'Click where the checkbox should go', 'field-radio': 'Click to place each option; options placed one after another form one group', 'field-dropdown': 'Click or drag to place a dropdown list', 'field-signature': 'Drag a box where the signer should sign', 'measure-distance': 'Drag to measure a distance', 'measure-perimeter': 'Click each point; double-click or press Enter to finish', 'measure-area': 'Click each corner; click the first point, double-click or press Enter to finish', highlight: 'Drag across text to highlight', 'redact-text': 'Drag across text to mark it for redaction', redact: 'Drag a box over content to redact', edit: 'Click any text to edit it in place; drag images to move', addtext: 'Click where the text should go', fill: 'Click a field to fill it in', whiteout: 'Drag to cover content with white' };
     if (hints[tool]) toast(hints[tool], '', 2200);
   }
   renderRibbon();
@@ -523,25 +556,13 @@ async function fillSidebar(t, key, body, closeOnPick) {
     });
     body.appendChild(wrap);
   } else if (key === 'outline') {
-    const ol = await bridge.call('outline', { doc: t.id }).catch(() => []);
-    if (!ol.length) body.innerHTML = '<div class="empty small">No bookmarks in this document</div>';
-    const walk = (items, depth) =>
-      items.forEach((b) => {
-        const e = h(`<div class="outline-item ellipsis" style="padding-left:${8 + depth * 14}px">${esc(b.title)}</div>`);
-        e.onclick = () => {
-          if (b.page >= 0) t.viewer.goto(b.page, true);
-          pick();
-        };
-        body.appendChild(e);
-        walk(b.children, depth + 1);
-      });
-    walk(ol, 0);
+    await structure.renderOutline(t, body, pick);
   } else if (key === 'comments') {
     const list = t.items.filter((i) => i.type !== 'redact');
     if (!list.length) body.innerHTML = '<div class="empty small">No comments or markup yet. Use the Comment tools to add some.</div>';
-    const names = { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikeout', squiggly: 'Squiggly', ink: 'Drawing', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', arrow: 'Arrow', freetext: 'Text box', note: 'Note', stamp: 'Stamp', text: 'Text', date: 'Date', symbol: 'Mark', signature: 'Signature', initials: 'Initials', image: 'Image', whiteout: 'Whiteout' };
+    const names = { field: 'Form field', link: 'Link', measure: 'Measurement', highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikeout', squiggly: 'Squiggly', ink: 'Drawing', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', arrow: 'Arrow', freetext: 'Text box', note: 'Note', stamp: 'Stamp', text: 'Text', date: 'Date', symbol: 'Mark', signature: 'Signature', initials: 'Initials', image: 'Image', whiteout: 'Whiteout' };
     for (const it of list.sort((a, b) => a.page - b.page)) {
-      const desc = it.contents || it.text || it.label || '';
+      const desc = it.contents || it.text || it.label || (it.type === 'field' ? it.name : it.type === 'link' ? it.url || `Page ${(it.target ?? 0) + 1}` : '');
       const e = h(`<div class="list-item"><div class="row small"><span class="swatch" style="width:12px;height:12px;background:${esc(it.color || '#888')}"></span><b>${names[it.type] || it.type}</b><span class="grow"></span><span class="muted tiny">p.${it.page + 1}</span></div>${desc ? `<div class="small" style="margin-top:4px">${esc(desc).slice(0, 160)}</div>` : ''}<div class="tiny muted" style="margin-top:3px">${esc(it.author || '')}</div></div>`);
       e.onclick = () => {
         t.viewer.goto(it.page, true, (it.rect || it.quads?.[0] || { y: 0 }).y);
@@ -731,11 +752,15 @@ export async function exportTo(t, target, opts = {}) {
         out: target.path,
         optimize: !!opts.optimize,
         mark_saved: opts.markSaved !== false,
-        opts: { items: t.exportItems(), author: settings.author, flatten: !!opts.flatten, encrypt: opts.encrypt || null, sanitize: opts.sanitize || null, keep_password: opts.keepPassword ?? true, meta: opts.meta || {} },
+        opts: { items: t.exportItems(), author: settings.author, flatten: !!opts.flatten, encrypt: opts.encrypt || null, sanitize: opts.sanitize || null, keep_password: opts.keepPassword ?? true, meta: opts.meta || {}, outline: t.outlineEdited ? t.outline : null },
         sign: opts.sign || null,
       }),
     );
+    // Designed form fields become real, fillable fields once written: pick up the saved copy.
+    const reload = opts.markSaved !== false && !opts.encrypt && !opts.flatten && t.items.some((i) => i.type === 'field');
+    if (reload) await structure.afterFieldSave(t, target.path).catch(toastErr);
     await bridge.finishSave(target);
+    if (reload) setTool(t, 'fill', true);
     if (opts.markSaved !== false) {
       if (target.finalize !== 'download') {
         t.path = target.final_path || target.path;
@@ -776,6 +801,9 @@ function showHome() {
     ['PDF → Word', 'word', '#1d4ed8', () => tools.pickThen((t) => drive.pdfToWord(t))],
     ['Organize pages', 'pages', '#0d9488', () => tools.pickThen((t) => organizer.open(t, app))],
     ['Watermark', 'watermark', '#64748b', () => tools.pickThen((t) => tools.watermark(t))],
+    ['Compare PDFs', 'compare', '#be185d', () => tools.pickThen((t) => compare.open(t))],
+    ['Batch process', 'batch', '#0f766e', () => batch.open()],
+    ['Create form', 'form', '#7e22ce', () => tools.pickThen((t) => switchRibbon(t, 'form'))],
     ['Digital IDs', 'key', '#9333ea', () => sign.manageIds()],
     ['Verify signature', 'verify', '#16a34a', () => tools.pickThen((t) => sign.verifyPanel(t))],
   ];
@@ -1038,11 +1066,16 @@ app.sidebarRefresh = sidebarRefresh;
 app.refreshChrome = refreshChrome;
 app.closeTab = closeTab;
 app.activate = activate;
+app.showSidebarTab = showSidebarTab;
+app.switchRibbon = switchRibbon;
 tools.init(app);
 view.init(app);
 sign.init(app);
 organizer.init(app);
 drive.init(app);
+structure.init(app);
+compare.init(app);
+batch.init(app);
 
 // ===================================================================== start
 document.body.classList.toggle('no-sidebar', !settings.showSidebar);
@@ -1063,6 +1096,12 @@ showHome();
     const files = await bridge.launchFiles().catch(() => []);
     for (const f of files || []) await openPath(f.path, f.name, { uri: f.uri });
   });
+  // Windows: offer once to become the default PDF app.
+  if (bridge.platform === 'windows' && !settings.askedDefault) {
+    const st = await bridge.defaultPdfApp('status');
+    settings.askedDefault = true;
+    if (st.supported && !st.isDefault && (await confirmBox('Make ChillPDF your default PDF app?', 'PDF files will open in ChillPDF when you double-click them. You can change this any time in Settings.', 'Yes, set as default'))) tools.makeDefault().catch(toastErr);
+  }
   const q = new URLSearchParams(location.search).get('open');
   if (q) openPath(q, q.split('/').pop());
 })();

@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
     let mut mats = HashMap::new();
     for p in 0..3 { mats.insert(p, e.page_info(info.id, p)?.m); }
     let mut meta = HashMap::new(); meta.insert("Author".to_string(), "Jorge Maravilla".to_string());
-    let annotated = chillpdf_core::annots::write_annotations(bytes, &items, &mats, "Jorge Maravilla", &meta)?;
+    let annotated = chillpdf_core::annots::write_annotations(bytes, &items, &mats, "Jorge Maravilla", &meta, None)?;
     std::fs::write(out.join("annotated.pdf"), &annotated)?;
     let i2 = e.open_bytes(annotated, "annotated.pdf", None, None)?;
     let imported = chillpdf_core::annots::take_imported(i2.id);

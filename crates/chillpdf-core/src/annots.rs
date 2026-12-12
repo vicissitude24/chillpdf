@@ -655,12 +655,12 @@ fn build_annot(ctx: &mut Ctx, item: &Value, m: &Mat, page_ref: ObjectId, author:
 }
 
 pub fn is_annotation_kind(kind: &str) -> bool {
-    matches!(kind, "highlight" | "underline" | "strikeout" | "squiggly" | "ink" | "rect" | "ellipse" | "line" | "arrow" | "freetext" | "note" | "stamp" | "measure")
+    matches!(kind, "highlight" | "underline" | "strikeout" | "squiggly" | "ink" | "rect" | "ellipse" | "line" | "arrow" | "freetext" | "note" | "stamp" | "measure" | "link" | "field")
 }
 
 /// Append annotations for `items` to `bytes` as an incremental update.
 /// `mats[page]` maps user space -> view space. Also updates document metadata.
-pub fn write_annotations(bytes: Vec<u8>, items: &[Value], mats: &HashMap<i32, Mat>, author: &str, meta: &HashMap<String, String>) -> Result<Vec<u8>> {
+pub fn write_annotations(bytes: Vec<u8>, items: &[Value], mats: &HashMap<i32, Mat>, author: &str, meta: &HashMap<String, String>, outline: Option<&[Value]>) -> Result<Vec<u8>> {
     let mut inc: IncrementalDocument = bytes.as_slice().try_into().map_err(|e| anyhow!("Unable to parse PDF for saving annotations: {e}"))?;
     let pages = inc.get_prev_documents().get_pages();
     let mut per_page: HashMap<i32, Vec<ObjectId>> = HashMap::new();
@@ -670,11 +670,29 @@ pub fn write_annotations(bytes: Vec<u8>, items: &[Value], mats: &HashMap<i32, Ma
             let page = item.get("page").and_then(|p| p.as_i64()).unwrap_or(0) as i32;
             let Some(page_id) = pages.get(&((page + 1) as u32)).copied() else { continue };
             let Some(m) = mats.get(&page) else { continue };
+            let kind = s(item, "type").unwrap_or_default();
+            if kind == "field" {
+                continue; // handled below (needs the AcroForm)
+            }
+            if kind == "link" {
+                if let Some(dict) = crate::structure::build_link(item, m, page_id, &pages) {
+                    let id = ctx.inc.new_document.add_object(dict);
+                    per_page.entry(page).or_default().push(id);
+                }
+                continue;
+            }
             if let Some(dict) = build_annot(&mut ctx, item, m, page_id, author)? {
                 let id = ctx.inc.new_document.add_object(dict);
                 per_page.entry(page).or_default().push(id);
             }
         }
+    }
+    let field_items: Vec<&Value> = items.iter().filter(|i| s(i, "type").as_deref() == Some("field")).collect();
+    for (page, id) in crate::structure::write_fields(&mut inc, &field_items, mats, &pages)? {
+        per_page.entry(page).or_default().push(id);
+    }
+    if let Some(ol) = outline {
+        crate::structure::write_outline(&mut inc, ol, &pages)?;
     }
     for (page, ids) in per_page {
         let page_id = pages[&((page + 1) as u32)];

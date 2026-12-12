@@ -135,7 +135,7 @@ impl Engine {
         let (form, info) = self.init_form(handle);
         let id = self.next_id;
         self.next_id += 1;
-        let sigs = unsafe { self.b.FPDF_GetSignatureCount(handle) };
+        let sigs = signed_count(self.b, handle);
         self.docs.insert(
             id,
             Doc {
@@ -344,7 +344,7 @@ impl Engine {
         let perms = unsafe { b.FPDF_GetDocPermissions(h) } as u32;
         let mut ver: c_int = 0;
         unsafe { b.FPDF_GetFileVersion(h, &mut ver) };
-        let sigs = unsafe { b.FPDF_GetSignatureCount(h) };
+        let sigs = signed_count(b, h);
         let mut meta = HashMap::new();
         for tag in ["Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate"] {
             let v = read_wide(|buf, len| unsafe { b.FPDF_GetMetaText(h, tag, buf, len) });
@@ -526,4 +526,21 @@ pub fn encode_jpeg(img: &Rgba, quality: u8) -> Result<Vec<u8>> {
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
     enc.encode(&rgb, img.w, img.h, image::ExtendedColorType::Rgb8)?;
     Ok(out)
+}
+
+/// Number of signature fields that actually carry a signature. PDFium also counts
+/// empty signature fields (placeholders waiting to be signed), which must not make
+/// the document look signed.
+fn signed_count(b: &'static Bindings, h: pdfium_render::prelude::FPDF_DOCUMENT) -> c_int {
+    unsafe {
+        let n = b.FPDF_GetSignatureCount(h);
+        let mut signed = 0;
+        for i in 0..n.max(0) {
+            let s = b.FPDF_GetSignatureObject(h, i);
+            if !s.is_null() && b.FPDFSignatureObj_GetContents(s, std::ptr::null_mut(), 0) > 0 {
+                signed += 1;
+            }
+        }
+        signed
+    }
 }

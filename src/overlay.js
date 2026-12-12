@@ -32,7 +32,9 @@ export const TOOL_DEFAULTS = {
   'redact-text': {},
 };
 const MARKUP = new Set(['highlight', 'underline', 'strikeout', 'squiggly', 'redact-text']);
-const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact', 'measure-distance']);
+const DRAG_SHAPES = new Set(['rect', 'ellipse', 'line', 'arrow', 'whiteout', 'redact', 'measure-distance', 'link', 'field-text', 'field-checkbox', 'field-radio', 'field-dropdown', 'field-signature']);
+const FIELD_SIZE = { text: [180, 22], checkbox: [16, 16], radio: [16, 16], dropdown: [160, 22], signature: [200, 50] };
+export const FIELD_LABEL = { text: 'Text', checkbox: 'Checkbox', radio: 'Option', dropdown: 'Dropdown', signature: 'Signature' };
 const POLY_TOOLS = new Set(['measure-perimeter', 'measure-area']);
 const CSS_FONT = (fam) => {
   const f = (fam || '').toLowerCase();
@@ -325,6 +327,31 @@ export class Overlay {
         el('image', { x: r.x, y: r.y, width: r.w, height: r.h, href: it.image, preserveAspectRatio: 'none' }, g);
         break;
       }
+      case 'field': {
+        const r = it.rect;
+        const round = it.kind === 'radio';
+        el('rect', { x: r.x, y: r.y, width: r.w, height: r.h, rx: round ? Math.min(r.w, r.h) / 2 : 1.5, fill: 'rgba(37,99,235,.12)', stroke: '#2563eb', 'stroke-width': 0.9, 'stroke-dasharray': it.kind === 'signature' ? '4 2' : null }, g);
+        if (it.kind === 'checkbox' || it.kind === 'radio') {
+          if (it.checked) {
+            if (round) el('circle', { cx: r.x + r.w / 2, cy: r.y + r.h / 2, r: Math.min(r.w, r.h) * 0.25, fill: '#1d4ed8' }, g);
+            else el('path', { d: `M${r.x + r.w * 0.2} ${r.y + r.h * 0.5} L${r.x + r.w * 0.42} ${r.y + r.h * 0.74} L${r.x + r.w * 0.8} ${r.y + r.h * 0.24}`, fill: 'none', stroke: '#1d4ed8', 'stroke-width': Math.max(1, r.w / 9) }, g);
+          }
+          const t = el('text', { x: r.x + r.w + 3, y: r.y + r.h * 0.72, fill: '#1d4ed8', 'font-family': 'Helvetica, Arial, sans-serif', 'font-size': 7 }, g);
+          t.textContent = it.kind === 'radio' ? `${it.name} · ${it.export || ''}` : it.name;
+        } else {
+          const fs = Math.min(9, Math.max(6, r.h * 0.5));
+          const t = el('text', { x: r.x + 4, y: r.y + Math.min(r.h / 2 + fs * 0.35, fs + 3), fill: '#1d4ed8', 'font-family': 'Helvetica, Arial, sans-serif', 'font-size': fs, 'font-weight': 700 }, g);
+          t.textContent = `${it.name}${it.required ? ' *' : ''}${it.kind === 'dropdown' ? '  ▾' : it.kind === 'signature' ? '  ✍' : ''}`;
+        }
+        break;
+      }
+      case 'link': {
+        const r = it.rect;
+        const quiet = this.tool === 'hand';
+        el('rect', { x: r.x, y: r.y, width: r.w, height: r.h, rx: 1.5, fill: quiet ? 'rgba(37,99,235,.04)' : 'rgba(37,99,235,.10)', stroke: '#2563eb', 'stroke-width': quiet ? 0.4 : 0.8, 'stroke-dasharray': '3 2' }, g);
+        g.appendChild(Object.assign(document.createElementNS(SVGNS, 'title'), { textContent: it.url || `Go to page ${(it.target ?? 0) + 1}` }));
+        break;
+      }
       case 'whiteout':
         el('rect', { x: it.rect.x, y: it.rect.y, width: it.rect.w, height: it.rect.h, fill: it.fill || '#fff', stroke: preview ? '#94a3b8' : 'none', 'stroke-dasharray': '3 2' }, g);
         break;
@@ -403,7 +430,7 @@ export class Overlay {
       bar.appendChild(b);
       return b;
     };
-    if (!['image', 'signature', 'initials', 'whiteout', 'redact'].includes(it.type)) {
+    if (!['image', 'signature', 'initials', 'whiteout', 'redact', 'field', 'link'].includes(it.type)) {
       const sw = h(`<button class="iconbtn" title="Colour"><span class="swatch" style="width:18px;height:18px;background:${esc(it.color || '#000')}"></span></button>`);
       sw.onclick = (e) => {
         e.stopPropagation();
@@ -412,6 +439,11 @@ export class Overlay {
       bar.appendChild(sw);
     }
     if (['freetext', 'text', 'date'].includes(it.type)) add('edit', 'Edit text', () => this.editText(it));
+    if (it.type === 'field') add('settings', 'Field properties', () => this.app.fieldProps?.(this.tab, it));
+    if (it.type === 'link') {
+      add('edit', 'Edit link', () => this.app.linkProps?.(this.tab, it));
+      add('share', 'Open link', () => this.app.followLink?.(this.tab, it));
+    }
     if (it.type === 'note' || MARKUP.has(it.type) || ['rect', 'ellipse', 'ink', 'line', 'arrow', 'stamp'].includes(it.type)) add('comment', 'Comment', () => this.editComment(it));
     if (['ink', 'rect', 'ellipse', 'line', 'arrow', 'freetext', 'text', 'date', 'highlight'].includes(it.type)) add('settings', 'Style', (b) => this.stylePopover(b, it));
     add('copy', 'Duplicate', () => this.duplicate(it));
@@ -743,6 +775,10 @@ export class Overlay {
         if (!it) return;
         e.preventDefault();
         e.stopPropagation();
+        if (tool === 'hand' && it.type === 'link' && !handle) {
+          this.app.followLink?.(this.tab, it);
+          return;
+        }
         if (tool === 'eraser') {
           this.remove(it);
           return;
@@ -882,7 +918,11 @@ export class Overlay {
         const b = bbox(it);
         if (b.w < 3 && b.h < 3) {
           // simple click: create a default-size shape
-          if (it.rect) it.rect = { x: d.start.x - 40, y: d.start.y - 25, w: 80, h: 50 };
+          if (it.type === 'field') {
+            const [fw, fh] = FIELD_SIZE[it.kind];
+            it.rect = { x: d.start.x, y: d.start.y - fh / 2, w: fw, h: fh };
+          } else if (it.type === 'link') it.rect = { x: d.start.x - 50, y: d.start.y - 9, w: 100, h: 18 };
+          else if (it.rect) it.rect = { x: d.start.x - 40, y: d.start.y - 25, w: 80, h: 50 };
           else it.points = [[d.start.x, d.start.y], [d.start.x + 80, d.start.y - 40]];
         }
         it.id = uid();
@@ -890,8 +930,9 @@ export class Overlay {
         it.created = pdfDate();
         if (it.type === 'measure') it.label = measureLabel(it);
         this.change(() => this.items.push(it));
-        if (!['redact', 'whiteout', 'measure-distance'].includes(d.tool) && !this.tab.stickyTool) this.app.setTool(this.tab, 'select', true);
+        if (!['redact', 'whiteout', 'measure-distance'].includes(d.tool) && !d.tool.startsWith('field-') && !this.tab.stickyTool) this.app.setTool(this.tab, 'select', true);
         this.select(it);
+        if (it.type === 'link') this.app.linkProps?.(this.tab, it, true);
       } else if (d.kind === 'markup') {
         const { quads, text } = await this.quadsBetween(d.page, d.a, d.b);
         if (quads.length) this.addMarkup(d.tool, d.page, quads, text);
@@ -972,6 +1013,25 @@ export class Overlay {
     if (tool === 'line' || tool === 'arrow') return { type: tool, page: d.page, points: [[start.x, start.y], [cur.x, cur.y]], color: props.color, width: props.width, opacity: props.opacity };
     const rect = { x: Math.min(start.x, cur.x), y: Math.min(start.y, cur.y), w: Math.abs(cur.x - start.x), h: Math.abs(cur.y - start.y) };
     if (tool === 'whiteout') return { type: 'whiteout', page: d.page, rect, fill: props.fill || '#ffffff' };
+    if (tool === 'link') return { type: 'link', page: d.page, rect, url: '' };
+    if (tool.startsWith('field-')) {
+      const kind = tool.slice(6);
+      const same = this.items.filter((i) => i.type === 'field' && i.kind === kind);
+      const it = { type: 'field', kind, page: d.page, rect, name: `${FIELD_LABEL[kind]} ${same.length + 1}`, size: 10, required: false };
+      if (kind === 'radio') {
+        // consecutive options join the most recent group
+        const last = same[same.length - 1];
+        it.name = last ? last.name : 'Choice';
+        it.export = `Option ${same.filter((i) => i.name === it.name).length + 1}`;
+      }
+      if (kind === 'dropdown') it.options = ['Option 1', 'Option 2', 'Option 3'];
+      if (kind === 'checkbox' || kind === 'radio') {
+        // keep toggle boxes square when dragged
+        const side = Math.max(rect.w, rect.h);
+        if (side > 3) it.rect = { x: rect.x, y: rect.y, w: side, h: side };
+      }
+      return it;
+    }
     if (tool === 'redact') return { type: 'redact', page: d.page, rect };
     return { type: tool, page: d.page, rect, color: props.color, width: props.width, opacity: props.opacity, fill: props.fill || '' };
   }

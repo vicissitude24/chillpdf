@@ -100,6 +100,28 @@ async fn launch_files<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> CmdResult<
     Ok(v)
 }
 
+/// Windows default-app helper. action: "status" | "open"
+#[tauri::command]
+async fn default_pdf_app<R: tauri::Runtime>(app: tauri::AppHandle<R>, action: String) -> CmdResult<Value> {
+    #[cfg(windows)]
+    {
+        if action == "open" {
+            let _ = win::register_file_handler();
+            use tauri_plugin_opener::OpenerExt;
+            // Windows 11 opens ChillPDF's own page; Windows 10 opens the Default apps list.
+            if app.opener().open_url("ms-settings:defaultapps?registeredAppUser=ChillPDF", None::<&str>).is_err() {
+                app.opener().open_url("ms-settings:defaultapps", None::<&str>).map_err(err)?;
+            }
+        }
+        return Ok(json!({ "supported": true, "isDefault": win::is_default_pdf_app() }));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, action);
+        Ok(json!({ "supported": false, "isDefault": false }))
+    }
+}
+
 // ------------------------------------------------------------------ page image protocol
 fn bmp_from_rgba(img: &chillpdf_core::engine::Rgba) -> Vec<u8> {
     let (w, h) = (img.w as usize, img.h as usize);
@@ -312,6 +334,12 @@ pub fn run() {
                 Ok(e)
             })
             .map_err(|e| format!("ChillPDF engine failed to start: {e}"))?;
+            #[cfg(windows)]
+            std::thread::spawn(|| {
+                if let Err(e) = win::register_file_handler() {
+                    eprintln!("chillpdf: file-type registration failed: {e}");
+                }
+            });
             let launch = pdf_args(&std::env::args().collect::<Vec<_>>());
             app.manage(AppState {
                 worker,
@@ -345,6 +373,7 @@ pub fn run() {
             engine,
             app_info,
             launch_files,
+            default_pdf_app,
             files::pick_files,
             files::save_target,
             files::save_folder,

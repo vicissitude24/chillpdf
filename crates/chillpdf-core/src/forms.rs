@@ -95,6 +95,30 @@ impl Engine {
         Ok(out)
     }
 
+    /// Remove a form field's widget from a page.
+    pub fn delete_field(&mut self, doc: u32, page: i32, annot: i32) -> Result<()> {
+        self.checkpoint(doc)?;
+        let p = self.page(doc, page)?;
+        let form = self.doc(doc)?.form;
+        let b = self.b;
+        unsafe {
+            // Tear down the form view of this page first so no stale widget object survives.
+            if !form.is_null() {
+                b.FORM_ForceToKillFocus(form);
+                b.FORM_OnBeforeClosePage(p, form);
+            }
+            let ok = b.FPDFPage_RemoveAnnot(p, annot);
+            if !form.is_null() {
+                b.FORM_OnAfterLoadPage(p, form);
+            }
+            if ok == 0 {
+                bail!("Unable to remove the field");
+            }
+        }
+        self.touch(doc);
+        Ok(())
+    }
+
     /// Set a field value. Text/combo: `value`. Checkbox/radio: `checked`.
     pub fn set_field(&mut self, doc: u32, page: i32, annot: i32, value: Option<&str>, checked: Option<bool>) -> Result<()> {
         self.checkpoint(doc)?;

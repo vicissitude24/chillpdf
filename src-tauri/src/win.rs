@@ -144,3 +144,56 @@ pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
         Ok(v)
     }
 }
+
+// ------------------------------------------------------------------ file-type registration
+pub const PROG_ID: &str = "ChillPDF.Document";
+
+/// Register ChillPDF (per user, no admin rights) as a PDF handler so Windows lists it under
+/// "Open with" and in Settings > Default apps. Windows does not allow apps to make
+/// themselves the default; the user confirms that in Settings.
+pub fn register_file_handler() -> Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let exe = std::env::current_exe()?;
+    let exe_s = exe.to_string_lossy().to_string();
+    let exe_name = exe.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "chillpdf.exe".into());
+    let open_cmd = format!("\"{exe_s}\" \"%1\"");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let set = |path: &str, name: &str, value: &str| -> Result<()> {
+        let (k, _) = hkcu.create_subkey(path)?;
+        let cur: std::result::Result<String, _> = k.get_value(name);
+        if cur.as_deref().ok() != Some(value) {
+            k.set_value(name, &value)?;
+        }
+        Ok(())
+    };
+    let classes = "Software\\Classes";
+    set(&format!("{classes}\\{PROG_ID}"), "", "PDF Document")?;
+    set(&format!("{classes}\\{PROG_ID}"), "FriendlyTypeName", "PDF Document")?;
+    set(&format!("{classes}\\{PROG_ID}\\DefaultIcon"), "", &format!("\"{exe_s}\",0"))?;
+    set(&format!("{classes}\\{PROG_ID}\\shell\\open\\command"), "", &open_cmd)?;
+    set(&format!("{classes}\\.pdf\\OpenWithProgids"), PROG_ID, "")?;
+    set(&format!("{classes}\\Applications\\{exe_name}"), "FriendlyAppName", "ChillPDF")?;
+    set(&format!("{classes}\\Applications\\{exe_name}\\shell\\open\\command"), "", &open_cmd)?;
+    set(&format!("{classes}\\Applications\\{exe_name}\\SupportedTypes"), ".pdf", "")?;
+    set("Software\\ChillPDF\\Capabilities", "ApplicationName", "ChillPDF")?;
+    set("Software\\ChillPDF\\Capabilities", "ApplicationDescription", "Fast PDF viewer and editor")?;
+    set("Software\\ChillPDF\\Capabilities\\FileAssociations", ".pdf", PROG_ID)?;
+    set("Software\\RegisteredApplications", "ChillPDF", "Software\\ChillPDF\\Capabilities")?;
+    // tell Explorer that associations changed
+    unsafe {
+        windows::Win32::UI::Shell::SHChangeNotify(windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED, windows::Win32::UI::Shell::SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+/// True when the user's current default app for .pdf is ChillPDF.
+pub fn is_default_pdf_app() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\UserChoice")
+        .and_then(|k| k.get_value::<String, _>("ProgId"))
+        .map(|p| p.eq_ignore_ascii_case(PROG_ID))
+        .unwrap_or(false)
+}

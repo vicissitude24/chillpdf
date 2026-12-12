@@ -32,9 +32,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tauri-plugin-single-instance = "=2.5.5"
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 image = { version = "0.25", default-features = false }
 windows = { version = "0.61", features = [
   "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams",
   "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Devices_ImageAcquisition",
-  "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_Memory",
+  "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_Memory", "Win32_UI_Shell",
 ] }

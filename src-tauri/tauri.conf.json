@@ -41,10 +41,10 @@
       "resources/pdfium/": "pdfium/"
     },
     "fileAssociations": [
-      { "ext": ["pdf"], "name": "PDF Document", "description": "PDF document", "role": "Editor", "mimeType": "application/pdf" }
+      { "ext": ["pdf"], "name": "ChillPDF.Document", "description": "PDF Document", "role": "Editor", "mimeType": "application/pdf" }
     ],
     "windows": {
-      "nsis": { "installMode": "currentUser", "displayLanguageSelector": false },
+      "nsis": { "installMode": "currentUser", "displayLanguageSelector": false, "installerHooks": "./windows/hooks.nsh" },
       "webviewInstallMode": { "type": "downloadBootstrapper" }
     },
     "android": { "minSdkVersion": 26 }

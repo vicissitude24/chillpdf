@@ -601,6 +601,23 @@ export async function flatten(t) {
 }
 
 // ------------------------------------------------------------------ convert
+/** Run OCR on an engine document (any platform). Returns the number of recognised words. */
+export async function ocrDoc(doc, pages, lang, skip, progress) {
+  if (bridge.platform !== 'android') return (await bridge.call('ocr', { doc, pages, lang, skip_text: skip })).words;
+  let words = 0;
+  for (const [k, p] of pages.entries()) {
+    progress?.(`Page ${k + 1} of ${pages.length}…`);
+    if (skip) {
+      const txt = await bridge.call('page_text', { doc, page: p });
+      if (txt.replace(/\W/g, '').length > 20) continue;
+    }
+    const img = await bridge.tempPath(`ocr-${p}.jpg`);
+    const rr = await bridge.call('render_to_file', { doc, page: p, scale: 300 / 72, out: img, format: 'jpg', annotations: false });
+    const ws = await bridge.nativeOcr(rr.path, lang);
+    words += (await bridge.call('ocr_words', { doc, page: p, words: ws, scale: 300 / 72 })).words;
+  }
+  return words;
+}
 export async function ocr(t) {
   const r = await formBox(
     'Recognise text (OCR)',
@@ -616,27 +633,7 @@ export async function ocr(t) {
   settings.ocrLang = r.lang;
   const pages = r.pages ? parseRanges(r.pages, pagesOf(t)) : t.info.pages.map((_, i) => i);
   let words = 0;
-  await withBusy('Recognising text…', async (b) => {
-    if (bridge.platform === 'android') {
-      await t.engineOp(async () => {
-        for (const [k, p] of pages.entries()) {
-          b.update(`Page ${k + 1} of ${pages.length}…`);
-          if (r.skip) {
-            const txt = await bridge.call('page_text', { doc: t.id, page: p });
-            if (txt.replace(/\W/g, '').length > 20) continue;
-          }
-          const img = await bridge.tempPath(`ocr-${p}.jpg`);
-          const rr = await bridge.call('render_to_file', { doc: t.id, page: p, scale: 300 / 72, out: img, format: 'jpg', annotations: false });
-          const ws = await bridge.nativeOcr(rr.path, r.lang);
-          const res = await bridge.call('ocr_words', { doc: t.id, page: p, words: ws, scale: 300 / 72 });
-          words += res.words;
-        }
-      }, pages);
-    } else {
-      const res = await t.engineOp(() => bridge.call('ocr', { doc: t.id, pages, lang: r.lang, skip_text: r.skip }), pages);
-      words = res.words;
-    }
-  });
+  await withBusy('Recognising text…', (b) => t.engineOp(async () => (words = await ocrDoc(t.id, pages, r.lang, r.skip, (m) => b.update(m))), pages));
   toast(words ? `Recognised ${words} words — text is now searchable and selectable` : 'No new text found (pages may already contain text)', words ? 'ok' : '', 5000);
 }
 export async function compress(t) {
@@ -733,8 +730,18 @@ async function newBlank(w, hh) {
 }
 
 // ------------------------------------------------------------------ settings
+/** Open the Windows page where ChillPDF can be chosen as the default PDF app. */
+export async function makeDefault() {
+  await bridge.defaultPdfApp('open');
+  toast('Windows Settings opened — next to “.pdf”, click the current app and choose ChillPDF, then “Set default”.', 'ok', 9000);
+}
+document.addEventListener('click', (e) => {
+  if (e.target.closest?.('[data-default-app]')) makeDefault().catch(toastErr);
+});
+
 export async function settingsDialog() {
   const info = await bridge.appInfo().catch(() => ({}));
+  const def = await bridge.defaultPdfApp('status');
   const r = await formBox(
     'Settings',
     [
@@ -743,6 +750,7 @@ export async function settingsDialog() {
       { name: 'theme', label: 'Appearance', type: 'select', value: settings.theme, options: [{ value: 'system', label: 'Match system' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }] },
       { name: 'renderQuality', label: 'Rendering sharpness', type: 'select', value: String(settings.renderQuality), options: [{ value: '0.75', label: 'Fast (saves memory)' }, { value: '1', label: 'Standard' }, { value: '1.5', label: 'Extra sharp' }] },
       { name: 'ocrLang', label: 'Default OCR language', type: 'select', value: settings.ocrLang, options: ['eng', 'fil', 'spa', 'chi_sim', 'jpn', 'msa'] },
+      ...(def.supported ? [{ type: 'html', html: def.isDefault ? '<div class="small"><b>Default PDF app:</b> ChillPDF opens your PDF files. ✓</div>' : '<div class="row" style="flex-wrap:wrap"><span class="small grow">ChillPDF is not your default PDF app.</span><button type="button" class="btn sm" data-default-app>Make ChillPDF my default PDF app</button></div>' }] : []),
       { type: 'html', html: `<div class="note small">ChillPDF ${esc(info.version || '')} · ${esc(info.platform || bridge.platform)}<br>Your files stay on this device. Google Drive is only contacted when you use a Drive feature.${info.dataDir ? `<br>App data: ${esc(info.dataDir)}` : ''}</div>` },
     ],
     'Save',

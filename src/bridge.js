@@ -159,6 +159,11 @@ export function onOpenRequest(cb) {
   T.transformCallback; // ensure internals loaded
   import('./tauri-events.js').then((m) => m.listen('open-files', (e) => cb(e.payload)));
 }
+/** Windows: is ChillPDF the default PDF app? action 'open' shows the Windows default-apps page. */
+export async function defaultPdfApp(action = 'status') {
+  if (isTauri && platform === 'windows') return invoke('default_pdf_app', { action }).catch(() => ({ supported: false, isDefault: false }));
+  return { supported: false, isDefault: false };
+}
 export async function appInfo() {
   if (isTauri) return invoke('app_info');
   return { version: '1.0.0', platform, dataDir: '(browser)' };
