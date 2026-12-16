@@ -301,7 +301,7 @@ export class Viewer {
       const scale = this.zoom * dpr;
       const fullW = p.w * scale;
       const s = fullW > MAX_FULL_PX ? MAX_FULL_PX / p.w : scale;
-      const key = `${s.toFixed(3)}:${this.tab.rev}`;
+      const key = `${s.toFixed(3)}:${this.tab.vrev}`;
       if (p.loadedKey !== key) {
         p.loadedKey = key;
         this.enqueue(p, s, key);
@@ -345,7 +345,7 @@ export class Viewer {
         }
         this.pump();
       };
-      img.src = bridge.renderUrl(this.tab.id, p.i, scale, this.tab.rev);
+      img.src = bridge.renderUrl(this.tab.id, p.i, scale, this.tab.vrev);
     }
   }
 
@@ -369,7 +369,7 @@ export class Viewer {
         p.el.insertBefore(img, p.layers);
         p.patch = img;
       };
-      img.src = bridge.renderUrl(this.tab.id, p.i, scale, this.tab.rev, clip);
+      img.src = bridge.renderUrl(this.tab.id, p.i, scale, this.tab.vrev, clip);
     }, 180);
   }
 

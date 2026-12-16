@@ -284,7 +284,10 @@ fn resources_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>, data: &std::path:
 fn pdf_args(args: &[String]) -> Vec<FileRef> {
     args.iter()
         .skip(1)
-        .filter(|a| a.to_lowercase().ends_with(".pdf") && std::path::Path::new(a).exists())
+        .filter(|a| {
+            let l = a.to_lowercase();
+            (l.ends_with(".pdf") || l.ends_with(".dxf") || l.ends_with(".dwg")) && std::path::Path::new(a).exists()
+        })
         .map(|a| FileRef { path: a.clone(), name: std::path::Path::new(a).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), uri: None })
         .collect()
 }
@@ -393,7 +396,7 @@ pub fn run() {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 let files: Vec<FileRef> = paths
                     .iter()
-                    .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false))
+                    .filter(|p| p.extension().map(|e| ["pdf", "dxf", "dwg"].iter().any(|x| e.eq_ignore_ascii_case(x))).unwrap_or(false))
                     .map(|p| FileRef { path: p.to_string_lossy().into_owned(), name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), uri: None })
                     .collect();
                 if let Some(st) = window.app_handle().try_state::<AppState>() {
@@ -423,6 +426,8 @@ pub fn run() {
             files::print_file,
             native::scan,
             native::twain_sources,
+            native::oda_status,
+            native::dwg_to_dxf,
             native::ocr_image,
             native::speak,
             native::stop_speaking,

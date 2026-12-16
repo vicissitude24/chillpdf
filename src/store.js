@@ -17,6 +17,7 @@ const defaults = {
   googleClientId: '',
   scanDriver: 'wia',
   twainSource: '',
+  odaPath: '',
 };
 
 function load() {

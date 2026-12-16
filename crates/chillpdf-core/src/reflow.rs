@@ -620,7 +620,7 @@ impl Engine {
     fn edit_ocr_paragraph(&mut self, doc: u32, page: i32, old: &[TextLine], handles: &[Vec<FPDF_PAGEOBJECT>], page_right: f64, new_text: &str, style: &TextStyle, force: bool) -> Result<ParaEditResult> {
         let n_old = old.len();
         const SCALE: f64 = 2.0;
-        let img = self.render(doc, page, SCALE, None, RenderOpts { annotations: false, forms: false, grayscale: false, print: false })?;
+        let img = self.render(doc, page, SCALE, None, RenderOpts { annotations: false, forms: false, grayscale: false, print: false, layers: false })?;
         // Heavy strokes in the scan mean bold type: compare the ink coverage of the lines
         // with what regular and bold faces typically produce.
         let coverage = median(old.iter().map(|l| {

@@ -11,6 +11,13 @@
   WriteRegStr HKCU "Software\Classes\Applications\chillpdf.exe" "FriendlyAppName" "ChillPDF"
   WriteRegStr HKCU "Software\Classes\Applications\chillpdf.exe\shell\open\command" "" '"$INSTDIR\chillpdf.exe" "%1"'
   WriteRegStr HKCU "Software\Classes\Applications\chillpdf.exe\SupportedTypes" ".pdf" ""
+  WriteRegStr HKCU "Software\Classes\ChillPDF.Drawing" "" "CAD drawing"
+  WriteRegStr HKCU "Software\Classes\ChillPDF.Drawing\DefaultIcon" "" '"$INSTDIR\chillpdf.exe",0'
+  WriteRegStr HKCU "Software\Classes\ChillPDF.Drawing\shell\open\command" "" '"$INSTDIR\chillpdf.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\.dwg\OpenWithProgids" "ChillPDF.Drawing" ""
+  WriteRegStr HKCU "Software\Classes\.dxf\OpenWithProgids" "ChillPDF.Drawing" ""
+  WriteRegStr HKCU "Software\Classes\Applications\chillpdf.exe\SupportedTypes" ".dwg" ""
+  WriteRegStr HKCU "Software\Classes\Applications\chillpdf.exe\SupportedTypes" ".dxf" ""
   WriteRegStr HKCU "Software\ChillPDF\Capabilities" "ApplicationName" "ChillPDF"
   WriteRegStr HKCU "Software\ChillPDF\Capabilities" "ApplicationDescription" "Fast PDF viewer and editor"
   WriteRegStr HKCU "Software\ChillPDF\Capabilities\FileAssociations" ".pdf" "ChillPDF.Document"
@@ -21,6 +28,9 @@
 !macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegValue HKCU "Software\Classes\.pdf\OpenWithProgids" "ChillPDF.Document"
   DeleteRegKey HKCU "Software\Classes\ChillPDF.Document"
+  DeleteRegValue HKCU "Software\Classes\.dwg\OpenWithProgids" "ChillPDF.Drawing"
+  DeleteRegValue HKCU "Software\Classes\.dxf\OpenWithProgids" "ChillPDF.Drawing"
+  DeleteRegKey HKCU "Software\Classes\ChillPDF.Drawing"
   DeleteRegKey HKCU "Software\Classes\Applications\chillpdf.exe"
   DeleteRegKey HKCU "Software\ChillPDF\Capabilities"
   DeleteRegKey /ifempty HKCU "Software\ChillPDF"

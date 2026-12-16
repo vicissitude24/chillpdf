@@ -75,7 +75,7 @@ impl Engine {
             if skip_text_pages && self.page_has_text(doc, p)? {
                 continue;
             }
-            let img = self.render(doc, p, OCR_SCALE, None, RenderOpts { annotations: false, forms: false, grayscale: false, print: true })?;
+            let img = self.render(doc, p, OCR_SCALE, None, RenderOpts { annotations: false, forms: false, grayscale: false, print: true, layers: false })?;
             let words = engine.recognize(&img, lang)?;
             total += self.apply_ocr_words(doc, p, &words, OCR_SCALE)?;
         }

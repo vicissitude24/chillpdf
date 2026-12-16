@@ -307,7 +307,7 @@ impl Engine {
     /// Replace a page by a 200-dpi image of itself with the marks burned in.
     pub fn rasterize_page(&mut self, doc: u32, page: i32, boxes: &[VRect], fill: &str) -> Result<()> {
         let scale = 200.0 / 72.0;
-        let mut img = self.render(doc, page, scale, None, RenderOpts { annotations: true, forms: true, grayscale: false, print: true })?;
+        let mut img = self.render(doc, page, scale, None, RenderOpts { annotations: true, forms: true, grayscale: false, print: true, layers: false })?;
         let (fr, fg, fb) = hex_to_rgb(fill);
         for bx in boxes {
             let x0 = (bx.x * scale).max(0.0) as u32;

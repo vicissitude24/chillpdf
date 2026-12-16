@@ -182,7 +182,8 @@ export function gridMenu(t, anchor) {
 export const MEASURE_UNITS = { in: 72, cm: 28.3465, mm: 2.83465, pt: 1 };
 export const REAL_UNITS = ['mm', 'cm', 'm', 'km', 'in', 'ft', 'yd', 'mi', 'pt'];
 export function measureScale() {
-  return settings.measureScale || { page: 1, pageUnit: 'cm', real: 1, realUnit: 'cm', precision: 2 };
+  // drawings carry their own scale (from the CAD file's units)
+  return app?.activeTab?.()?.measureScale || settings.measureScale || { page: 1, pageUnit: 'cm', real: 1, realUnit: 'cm', precision: 2 };
 }
 /** Convert a length in points to the real-world unit of the scale. */
 export function toReal(pts, sc = measureScale()) {
@@ -221,10 +222,14 @@ export async function scaleDialog() {
   );
   if (!r) return;
   if (!(r.page > 0) || !(r.real > 0)) return toast('Enter values greater than zero', 'err');
-  settings.measureScale = { page: r.page, pageUnit: r.pageUnit, real: r.real, realUnit: r.realUnit, precision: Number(r.precision) };
+  const nsc = { page: r.page, pageUnit: r.pageUnit, real: r.real, realUnit: r.realUnit, precision: Number(r.precision) };
+  const at = app.activeTab();
+  if (at?.measureScale) at.measureScale = nsc;
+  else settings.measureScale = nsc;
   for (const t of app.tabs) {
     // refresh labels of unsaved measurements
-    t.overlay.change(() => t.items.filter((i) => i.type === 'measure').forEach((i) => (i.label = measureLabel(i))));
+    if (t.measureScale && t !== at) continue;
+    t.overlay.change(() => t.items.filter((i) => i.type === 'measure').forEach((i) => (i.label = measureLabel(i, t.measureScale || settings.measureScale || undefined))));
   }
   toast(`Scale: ${r.page} ${r.pageUnit} = ${r.real} ${r.realUnit}`, 'ok');
 }

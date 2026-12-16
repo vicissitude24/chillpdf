@@ -26,6 +26,8 @@ pub struct Target {
 fn filters(kind: &str) -> (&'static str, Vec<&'static str>) {
     match kind {
         "pdf" => ("PDF documents", vec!["pdf"]),
+        "doc" => ("PDF documents and drawings", vec!["pdf", "dwg", "dxf"]),
+        "cad" => ("CAD drawings (DWG, DXF)", vec!["dwg", "dxf"]),
         "image" => ("Images", vec!["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"]),
         "office" => ("Office documents", vec!["doc", "docx", "odt", "rtf", "txt", "xls", "xlsx", "ods", "csv", "ppt", "pptx", "odp"]),
         "p12" => ("Digital ID", vec!["p12", "pfx"]),

@@ -83,6 +83,8 @@ pub struct Engine {
     pub signer: Option<Box<dyn crate::sign::ExternalSigner>>,
     /// HTTP client of the app shell (RFC 3161 timestamp requests)
     pub http: Option<Box<dyn crate::sign::HttpPost>>,
+    /// Layers hidden on screen, per document
+    pub(crate) layer_views: HashMap<u32, crate::layers::LayerView>,
 }
 
 const MAX_UNDO_BYTES: usize = 400 * 1024 * 1024;
@@ -96,7 +98,7 @@ impl Engine {
         let b: &'static Bindings = Box::leak(bindings);
         unsafe { b.FPDF_InitLibrary() };
         let _ = std::fs::create_dir_all(&data_dir);
-        Ok(Engine { b, docs: HashMap::new(), next_id: 1, resources_dir, data_dir, font_index: None, ocr: None, signer: None, http: None })
+        Ok(Engine { b, docs: HashMap::new(), next_id: 1, resources_dir, data_dir, font_index: None, ocr: None, signer: None, http: None, layer_views: HashMap::new() })
     }
 
     pub fn doc(&mut self, id: u32) -> Result<&mut Doc> {
@@ -231,6 +233,7 @@ impl Engine {
     }
 
     pub fn close(&mut self, id: u32) -> Result<()> {
+        self.drop_layer_view(id);
         if let Some(mut d) = self.docs.remove(&id) {
             self.close_handle(&mut d);
         }
@@ -377,9 +380,16 @@ impl Engine {
     /// Render page `index` at `scale` (device px per point). Optional clip in device px
     /// (x, y, w, h) renders only that tile of the full-page raster.
     pub fn render(&mut self, id: u32, index: i32, scale: f64, clip: Option<(i32, i32, i32, i32)>, opts: RenderOpts) -> Result<Rgba> {
-        let p = self.page(id, index)?;
+        let mut p = self.page(id, index)?;
         let b = self.b;
-        let form = self.doc(id)?.form;
+        let mut form = self.doc(id)?.form;
+        if opts.layers {
+            // some layers hidden: draw from the layer view (form fields come from its annotations)
+            if let Ok(Some(vp)) = self.view_page(id, index) {
+                p = vp;
+                form = std::ptr::null_mut();
+            }
+        }
         let (pw, ph) = unsafe { (b.FPDF_GetPageWidthF(p) as f64, b.FPDF_GetPageHeightF(p) as f64) };
         let full_w = (pw * scale).round().max(1.0) as i32;
         let full_h = (ph * scale).round().max(1.0) as i32;
@@ -501,11 +511,13 @@ pub struct RenderOpts {
     pub forms: bool,
     pub grayscale: bool,
     pub print: bool,
+    /// honour the layers hidden on screen (display and printing only)
+    pub layers: bool,
 }
 
 impl Default for RenderOpts {
     fn default() -> Self {
-        RenderOpts { annotations: true, forms: true, grayscale: false, print: false }
+        RenderOpts { annotations: true, forms: true, grayscale: false, print: false, layers: false }
     }
 }
 

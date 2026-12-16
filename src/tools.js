@@ -940,6 +940,7 @@ document.addEventListener('click', (e) => {
 export async function settingsDialog() {
   const info = await bridge.appInfo().catch(() => ({}));
   const def = await bridge.defaultPdfApp('status');
+  const oda = await bridge.odaStatus(settings.odaPath).catch(() => ({}));
   const r = await formBox(
     'Settings',
     [
@@ -950,6 +951,9 @@ export async function settingsDialog() {
       { name: 'ocrLang', label: 'Default OCR language', type: 'select', value: settings.ocrLang, options: ['eng', 'fil', 'spa', 'chi_sim', 'jpn', 'msa'] },
       ...(bridge.platform === 'windows'
         ? [{ name: 'scanDriver', label: 'Scanner driver', type: 'select', value: settings.scanDriver, options: [{ value: 'wia', label: 'Windows (WIA), recommended' }, { value: 'twain', label: 'TWAIN, for older scanners (experimental)' }] }]
+        : []),
+      ...(bridge.platform === 'windows'
+        ? [{ name: 'odaPath', label: 'DWG converter (ODA File Converter) location: leave empty to find it automatically', value: settings.odaPath || '', placeholder: oda.found ? `Found: ${oda.path}` : 'Not installed yet: open a DWG file for the steps' }]
         : []),
       ...(def.supported ? [{ type: 'html', html: def.isDefault ? '<div class="small"><b>Default PDF app:</b> ChillPDF opens your PDF files. ✓</div>' : '<div class="row" style="flex-wrap:wrap"><span class="small grow">ChillPDF is not your default PDF app.</span><button type="button" class="btn sm" data-default-app>Make ChillPDF my default PDF app</button></div>' }] : []),
       { type: 'html', html: `<div class="note small">ChillPDF ${esc(info.version || '')} · ${esc(info.platform || bridge.platform)}<br>Your files stay on this device. Google Drive is only contacted when you use a Drive feature.${info.dataDir ? `<br>App data: ${esc(info.dataDir)}` : ''}</div>` },
@@ -963,6 +967,7 @@ export async function settingsDialog() {
   settings.renderQuality = Number(r.renderQuality);
   settings.ocrLang = r.ocrLang;
   if (r.scanDriver) settings.scanDriver = r.scanDriver;
+  if (r.odaPath != null) settings.odaPath = r.odaPath.trim().replace(/^"|"$/g, '');
   applyTheme();
   for (const t of app.tabs) {
     t.quality = settings.renderQuality;

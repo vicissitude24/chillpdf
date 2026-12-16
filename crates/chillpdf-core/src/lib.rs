@@ -27,3 +27,5 @@ pub mod reflow;
 pub mod word;
 pub mod pdfa;
 pub(crate) mod pdfa_fonts;
+pub mod cad;
+pub mod layers;

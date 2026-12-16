@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Result};
 use chillpdf_core::engine::Rgba;
 use chillpdf_core::ocr::{OcrEngine, OcrWord};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::core::{BSTR, HSTRING};
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -292,6 +292,14 @@ pub fn register_file_handler() -> Result<()> {
     set(&format!("{classes}\\Applications\\{exe_name}"), "FriendlyAppName", "ChillPDF")?;
     set(&format!("{classes}\\Applications\\{exe_name}\\shell\\open\\command"), "", &open_cmd)?;
     set(&format!("{classes}\\Applications\\{exe_name}\\SupportedTypes"), ".pdf", "")?;
+    // CAD drawings: offered in "Open with", never made the default
+    set(&format!("{classes}\\ChillPDF.Drawing"), "", "CAD drawing")?;
+    set(&format!("{classes}\\ChillPDF.Drawing\\DefaultIcon"), "", &format!("\"{exe_s}\",0"))?;
+    set(&format!("{classes}\\ChillPDF.Drawing\\shell\\open\\command"), "", &open_cmd)?;
+    for ext in [".dwg", ".dxf"] {
+        set(&format!("{classes}\\{ext}\\OpenWithProgids"), "ChillPDF.Drawing", "")?;
+        set(&format!("{classes}\\Applications\\{exe_name}\\SupportedTypes"), ext, "")?;
+    }
     set("Software\\ChillPDF\\Capabilities", "ApplicationName", "ChillPDF")?;
     set("Software\\ChillPDF\\Capabilities", "ApplicationDescription", "Fast PDF viewer and editor")?;
     set("Software\\ChillPDF\\Capabilities\\FileAssociations", ".pdf", PROG_ID)?;
@@ -528,4 +536,98 @@ impl ExternalSigner for WinCertStore {
             Ok(sig)
         }
     }
+}
+
+// ------------------------------------------------------------------ DWG drawings
+// DWG is AutoCAD's closed format. ChillPDF converts it to DXF with the free ODA File
+// Converter (Open Design Alliance), which the user installs separately.
+
+fn is_oda_exe(p: &Path) -> bool {
+    p.is_file() && p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("ODAFileConverter.exe")).unwrap_or(false)
+}
+
+/// Where the ODA File Converter is installed (the user's choice first, then the
+/// standard install folders, newest version first).
+pub fn find_oda(custom: Option<&str>) -> Option<PathBuf> {
+    if let Some(c) = custom.map(str::trim).filter(|c| !c.is_empty()) {
+        let p = PathBuf::from(c);
+        if is_oda_exe(&p) {
+            return Some(p);
+        }
+        let inner = p.join("ODAFileConverter.exe");
+        if is_oda_exe(&inner) {
+            return Some(inner);
+        }
+    }
+    let mut roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(v) = std::env::var_os(var) {
+            roots.push(PathBuf::from(&v).join("ODA"));
+            roots.push(PathBuf::from(v).join("Programs").join("ODA"));
+        }
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    for r in roots {
+        let Ok(rd) = std::fs::read_dir(&r) else { continue };
+        for e in rd.flatten() {
+            let exe = e.path().join("ODAFileConverter.exe");
+            if is_oda_exe(&exe) {
+                found.push(exe);
+            }
+        }
+    }
+    // folder names carry the version ("ODAFileConverter 25.12.0"): highest last after sorting
+    found.sort_by_key(|p| {
+        let name = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>()
+    });
+    found.pop()
+}
+
+/// Convert one DWG file to DXF in `work` (an empty folder of our own). Returns the DXF path.
+pub fn dwg_to_dxf(oda: &Path, input: &Path, work: &Path) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let src = work.join("in");
+    let dst = work.join("out");
+    std::fs::create_dir_all(&src)?;
+    std::fs::create_dir_all(&dst)?;
+    // a plain file name, so the converter's file filter matches exactly this drawing
+    let local = src.join("drawing.dwg");
+    std::fs::copy(input, &local).map_err(|e| anyhow!("Could not read the drawing: {e}"))?;
+    let mut child = Command::new(oda)
+        .arg(&src)
+        .arg(&dst)
+        .arg("ACAD2018")
+        .arg("DXF")
+        .arg("0")
+        .arg("1")
+        .arg("drawing.dwg")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| anyhow!("Could not start the ODA File Converter: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(300) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("The ODA File Converter took longer than 5 minutes and was stopped"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = dst.join("drawing.dxf");
+    if out.is_file() && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(out);
+    }
+    // the converter leaves a .err report next to failed files
+    let report = std::fs::read_to_string(dst.join("drawing.dwg.err")).or_else(|_| std::fs::read_to_string(dst.join("drawing.err"))).unwrap_or_default();
+    let report: String = report.lines().filter(|l| !l.trim().is_empty()).take(3).collect::<Vec<_>>().join(" ");
+    Err(anyhow!("The ODA File Converter could not convert this drawing{}", if report.is_empty() { String::new() } else { format!(": {report}") }))
 }

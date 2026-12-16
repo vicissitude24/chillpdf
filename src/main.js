@@ -19,6 +19,7 @@ import * as view from './view.js';
 import * as structure from './structure.js';
 import * as compare from './compare.js';
 import * as batch from './batch.js';
+import * as cad from './cad.js';
 
 applyTheme();
 const app = {
@@ -49,6 +50,10 @@ class DocTab {
     this.ribbon = 'home';
     this.quality = settings.renderQuality;
     this.view = 'viewer';
+  }
+  /** Tile cache key: document revision plus the layer visibility version. */
+  get vrev() {
+    return this.lrev ? `${this.rev}.${this.lrev}` : this.rev;
   }
   pushHistory(e) {
     this.history.push(e);
@@ -519,6 +524,7 @@ function buildSidebar(t) {
       <button class="iconbtn" data-st="comments" title="Comments">${icon('comment')}</button>
       <button class="iconbtn" data-st="attachments" title="Attachments">${icon('clip')}</button>
       <button class="iconbtn" data-st="signatures" title="Signatures">${icon('verify')}</button>
+      <button class="iconbtn" data-st="layers" title="Layers" hidden>${icon('layers')}</button>
     </div><div class="side-body"></div></div>`);
   sb.querySelector('.side-tabs').onclick = (e) => {
     const b = e.target.closest('[data-st]');
@@ -544,7 +550,7 @@ function showSidebarTab(key, t = app.active) {
 async function mobileSidebar(t, key) {
   const body = h('<div style="max-height:60vh;overflow:auto"></div>');
   await fillSidebar(t, key, body, true);
-  modal({ title: { thumbs: 'Pages', outline: 'Bookmarks', comments: 'Comments', attachments: 'Attachments', signatures: 'Signatures' }[key], body });
+  modal({ title: { thumbs: 'Pages', outline: 'Bookmarks', comments: 'Comments', attachments: 'Attachments', signatures: 'Signatures', layers: 'Layers' }[key], body });
 }
 async function sidebarRefresh(t) {
   if (!t?.sidebar) return;
@@ -558,7 +564,7 @@ async function fillSidebar(t, key, body, closeOnPick) {
     const wrap = h('<div class="thumbs"></div>');
     t.info.pages.forEach((p, i) => {
       const scale = Math.min(150 / p.w, 190 / p.h);
-      const th = h(`<div class="thumb ${i === t.viewer.cur ? 'cur' : ''}" data-i="${i}"><img loading="lazy" width="${Math.round(p.w * scale)}" height="${Math.round(p.h * scale)}" src="${bridge.renderUrl(t.id, i, scale * (devicePixelRatio || 1), t.rev, null, true)}"><div class="num">${i + 1}</div></div>`);
+      const th = h(`<div class="thumb ${i === t.viewer.cur ? 'cur' : ''}" data-i="${i}"><img loading="lazy" width="${Math.round(p.w * scale)}" height="${Math.round(p.h * scale)}" src="${bridge.renderUrl(t.id, i, scale * (devicePixelRatio || 1), t.vrev, null, true)}"><div class="num">${i + 1}</div></div>`);
       th.onclick = () => {
         t.viewer.goto(i, true);
         pick();
@@ -611,6 +617,8 @@ async function fillSidebar(t, key, body, closeOnPick) {
     }
   } else if (key === 'signatures') {
     await sign.renderSignatureList(t, body);
+  } else if (key === 'layers') {
+    await cad.renderLayers(t, body);
   }
 }
 
@@ -696,12 +704,17 @@ export function addTab(res, meta) {
   buildTab(t);
   activate(t);
   if (res.items?.length) toast(`${res.items.length} ChillPDF annotation(s) restored for editing`);
+  // PDFs with layers get the Layers tab (checked in the background)
+  cad.detectLayers(t).then((has) => {
+    if (has && !res.cad && settings.showSidebar && !bridge.isMobile && t.sidebarTab === 'thumbs') toast('This PDF has layers: see the Layers tab in the side panel', '', 4000);
+  });
   return t;
 }
 app.addTab = addTab;
 
 // ===================================================================== open / save
 export async function openPath(path, name, extra = {}) {
+  if (cad.isDrawing(name || path)) return cad.openDrawing(path, name, extra);
   const existing = app.tabs.find((t) => t.path === path);
   if (existing) return activate(existing);
   let password;
@@ -716,6 +729,14 @@ export async function openPath(path, name, extra = {}) {
       addRecent({ path, name: t.name, uri: extra.uri || null, pages: res.info.pages.length, driveId: extra.driveId || null });
       return t;
     } catch (e) {
+      // not a PDF after all: perhaps a drawing that came without its file extension
+      if (String(e.message).includes('not a valid PDF')) {
+        const d = await bridge.call('cad_open', { path, name: name || 'Drawing', author: settings.author }).catch(() => null);
+        if (d) {
+          await bridge.call('close', { doc: d.info.id }).catch(() => {});
+          return cad.openDrawing(path, (name || 'Drawing').replace(/\.[^.]*$/, '') + '.dxf', extra);
+        }
+      }
       if (String(e.message).includes('PASSWORD_REQUIRED')) {
         password = await promptBox(password ? 'Wrong password — try again' : 'Password required', `“${name || path.split(/[\\/]/).pop()}” is protected. Enter the password to open it.`, '', 'password');
         if (password == null) return null;
@@ -729,7 +750,7 @@ export async function openPath(path, name, extra = {}) {
 app.openPath = openPath;
 
 export async function openDialog() {
-  const files = await bridge.pickPdf(true).catch((e) => (toastErr(e), []));
+  const files = await bridge.pickDocs(true).catch((e) => (toastErr(e), []));
   for (const f of files) await openPath(f.path, f.name, { uri: f.uri });
 }
 app.openDialog = openDialog;
@@ -816,6 +837,7 @@ function showHome() {
     ['Watermark', 'watermark', '#64748b', () => tools.pickThen((t) => tools.watermark(t))],
     ['Compare PDFs', 'compare', '#be185d', () => tools.pickThen((t) => compare.open(t))],
     ['Batch process', 'batch', '#0f766e', () => batch.open()],
+    ['Open CAD drawing', 'layers', '#ea580c', () => cad.openDrawingDialog()],
     ['Create form', 'form', '#7e22ce', () => tools.pickThen((t) => switchRibbon(t, 'form'))],
     ['Digital IDs', 'key', '#9333ea', () => sign.manageIds()],
     ['Verify signature', 'verify', '#16a34a', () => tools.pickThen((t) => sign.verifyPanel(t))],
@@ -899,6 +921,7 @@ root.addEventListener('click', (e) => {
       { label: 'Bookmarks', icon: 'bookmark', action: () => showSidebarTab('outline') },
       { label: 'Comments', icon: 'comment', action: () => showSidebarTab('comments') },
       { label: 'Signatures', icon: 'verify', action: () => showSidebarTab('signatures') },
+      ...(t.layerInfo?.layers?.length ? [{ label: 'Layers', icon: 'layers', action: () => showSidebarTab('layers') }] : []),
       { label: 'Document properties', icon: 'info', action: () => tools.properties(t) },
       '-',
       { label: 'Settings', icon: 'settings', action: () => tools.settingsDialog() },
@@ -1100,7 +1123,7 @@ window.addEventListener('dragover', (e) => {
   if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
   e.preventDefault();
   if (!dz) {
-    dz = h('<div class="dropzone">Drop PDF files to open</div>');
+    dz = h('<div class="dropzone">Drop PDF files or drawings to open</div>');
     document.body.appendChild(dz);
   }
 });
@@ -1116,7 +1139,7 @@ window.addEventListener('drop', async (e) => {
   dz = null;
   if (bridge.isTauri) return; // Tauri delivers native paths via the open-files event
   for (const f of e.dataTransfer.files) {
-    if (!/\.pdf$/i.test(f.name)) continue;
+    if (!/\.(pdf|dxf|dwg)$/i.test(f.name)) continue;
     const up = await bridge.uploadFile(f);
     await openPath(up.path, f.name);
   }
@@ -1151,6 +1174,7 @@ drive.init(app);
 structure.init(app);
 compare.init(app);
 batch.init(app);
+cad.init(app);
 
 // ===================================================================== start
 document.body.classList.toggle('no-sidebar', !settings.showSidebar);

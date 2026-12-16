@@ -726,6 +726,7 @@ dependencies = [
  "chrono",
  "cms",
  "der",
+ "encoding_rs",
  "flate2",
  "image",
  "lopdf",

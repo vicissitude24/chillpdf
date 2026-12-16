@@ -242,6 +242,37 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
             }
             json!({ "info": e.info(id)?, "items": [] })
         }
+        "cad_open" => {
+            let path: String = arg(a, "path")?;
+            let data = std::fs::read(&path).map_err(|err| anyhow::anyhow!("Cannot read {path}: {err}"))?;
+            let stem = std::path::Path::new(&opt::<String>(a, "name").unwrap_or_else(|| path.clone()))
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Drawing".into());
+            let fonts = {
+                let fi = e.fonts();
+                let pick1 = |fam: &str| fi.pick(fam, false, false).map(|f| std::path::PathBuf::from(&f.path));
+                let pick = |fams: &str| fams.split(',').find_map(|f| pick1(f));
+                crate::cad::CadFonts {
+                    sans: pick("liberationsans,arimo,arial"),
+                    serif: pick("liberationserif,tinos,timesnewroman"),
+                    mono: pick("liberationmono,cousine,couriernew"),
+                    fallback: pick("dejavusans,arialunicodems,segoeui,arial,notosans,roboto"),
+                    cjk: pick("ipagothic,ipapgothic,msgothic,yugothic,microsoftyahei,simsun,malgungothic,notosanscjkjp,notosanscjksc,notosanscjk,droidsansfallback"),
+                }
+            };
+            let opts = crate::cad::CadOpts { title: stem.clone(), author: opt::<String>(a, "author").unwrap_or_default(), fonts };
+            let (pdf, cad) = crate::cad::dxf_to_pdf(&data, &opts)?;
+            let info = e.open_bytes(pdf, &format!("{stem}.pdf"), None, None)?;
+            let id = info.id;
+            e.doc(id)?.modified = true;
+            json!({ "info": e.info(id)?, "items": [], "cad": cad })
+        }
+        "layers_list" => json!(e.layers_list(doc()?)?),
+        "layers_set" => {
+            e.layers_set(doc()?, arg(a, "hidden")?)?;
+            json!(null)
+        }
         "new_blank" => {
             let id = e.new_document(&opt::<String>(a, "name").unwrap_or_else(|| "Untitled.pdf".into()))?;
             e.insert_blank(id, 0, opt(a, "w").unwrap_or(595.28), opt(a, "h").unwrap_or(841.89))?;
@@ -354,7 +385,7 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
         "ocr_words" => json!({ "words": e.apply_ocr_words(doc()?, page()?, &arg::<Vec<crate::ocr::OcrWord>>(a, "words")?, arg(a, "scale")?)? }),
         "render_to_file" => {
             let scale: f64 = opt(a, "scale").unwrap_or(crate::ocr::OCR_SCALE);
-            let img = e.render(doc()?, page()?, scale, None, RenderOpts { annotations: opt(a, "annotations").unwrap_or(true), forms: true, grayscale: false, print: true })?;
+            let img = e.render(doc()?, page()?, scale, None, RenderOpts { annotations: opt(a, "annotations").unwrap_or(true), forms: true, grayscale: false, print: true, layers: true })?;
             let fmt: String = opt(a, "format").unwrap_or_else(|| "png".into());
             let bytes = if fmt == "jpg" || fmt == "jpeg" { crate::engine::encode_jpeg(&img, opt(a, "quality").unwrap_or(90))? } else { crate::engine::encode_png(&img)? };
             let mut r = write_out(&arg::<String>(a, "out")?, &bytes)?;
@@ -431,5 +462,5 @@ pub fn call(e: &mut Engine, cmd: &str, a: &Value) -> Result<Value> {
 
 /// Render helper used by the shells' image endpoints.
 pub fn render(e: &mut Engine, doc: u32, page: i32, scale: f64, clip: Option<(i32, i32, i32, i32)>, annotations: bool) -> Result<crate::engine::Rgba> {
-    e.render(doc, page, scale.clamp(0.05, 12.0), clip, RenderOpts { annotations, ..Default::default() })
+    e.render(doc, page, scale.clamp(0.05, 12.0), clip, RenderOpts { annotations, layers: true, ..Default::default() })
 }

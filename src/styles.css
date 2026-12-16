@@ -476,3 +476,21 @@ section:first-child > .reader-page { margin-top: 0; }
 .pdfa-report .pdfa-list { margin: 6px 0 2px; padding-left: 20px; line-height: 1.5; font-size: 12.5px; }
 .pdfa-report .pdfa-list li { margin: 2px 0; }
 .pdfa-report .small { font-size: 12px; margin-top: 4px; }
+
+/* ---------- layers panel (CAD drawings, PDFs with layers) */
+.layers-panel { display: flex; flex-direction: column; gap: 8px; }
+.layers-panel .layer-search { width: 100%; }
+.layer-bulk { gap: 6px; flex-wrap: nowrap; }
+.layer-bulk .btn { padding: 5px 9px; font-size: 12px; flex: 1 1 auto; justify-content: center; }
+.layer-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
+.layer-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; font-size: 13px; cursor: pointer; border-bottom: 1px solid var(--line); min-height: 36px; }
+.layer-row:last-child { border-bottom: 0; }
+.layer-row:hover { background: var(--hover, rgba(127,127,127,.08)); }
+.layer-row input { margin: 0; width: 16px; height: 16px; accent-color: var(--brand-2); flex: none; }
+.layer-row:has(input:not(:checked)) .grow { color: var(--ink-2); text-decoration: line-through; text-decoration-color: var(--line-2); }
+.layer-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; box-shadow: 0 0 0 1px var(--line-2); }
+.layer-ic { width: 14px; height: 14px; flex: none; color: var(--ink-2); display: inline-flex; }
+.layer-ic svg { width: 14px; height: 14px; }
+.layer-group { font-weight: 600; }
+.layer-note { line-height: 1.4; }
+ol.steps { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }

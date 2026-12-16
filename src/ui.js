@@ -73,7 +73,7 @@ export function modal({ title, body, buttons = [{ label: 'Close', value: null }]
     onOpen?.(ctl);
     // put the cursor in the first field, unless it is already somewhere inside the dialog
     setTimeout(() => {
-      if (!m.contains(document.activeElement)) $('input:not([type=checkbox]):not([type=radio]), textarea, select', b)?.focus();
+      if (!m.contains(document.activeElement)) $('input:not([type=checkbox]):not([type=radio]):not([data-nofocus]), textarea, select', b)?.focus();
     }, 30);
   });
 }

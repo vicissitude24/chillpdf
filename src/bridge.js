@@ -72,6 +72,8 @@ export async function pickFiles({ accept = '.pdf,application/pdf', multiple = fa
   return Promise.all(files.map(webUpload));
 }
 export const pickPdf = (multiple = false) => pickFiles({ multiple, kind: 'pdf' });
+/** PDFs and, on computers, CAD drawings (the phone has its own drawing picker). */
+export const pickDocs = (multiple = false) => (platform === 'android' ? pickPdf(multiple) : pickFiles({ multiple, kind: 'doc', accept: '.pdf,.dxf,.dwg,application/pdf' }));
 export const pickImages = (multiple = true) => pickFiles({ accept: 'image/*', multiple, kind: 'image' });
 
 /** Ask where to save. Returns {path, finalize} or null when cancelled. */
@@ -132,6 +134,20 @@ export async function scan(source = 'auto') {
   return Promise.all(files.map(webUpload));
 }
 /** Scanners that have a TWAIN driver (Windows desktop only). -> { sources: [{id,name,bits}], manager } */
+/** ODA File Converter (DWG support) on Windows: {supported, found, path}. */
+export async function odaStatus(oda) {
+  if (isTauri && platform === 'windows') return invoke('oda_status', { oda: oda || null });
+  return { supported: false, found: false, path: null };
+}
+/** Convert a DWG drawing to DXF (Windows with the ODA File Converter). */
+export async function dwgToDxf(path, oda) {
+  if (!isTauri) throw new Error('DWG_UNSUPPORTED');
+  try {
+    return await invoke('dwg_to_dxf', { path, oda: oda || null });
+  } catch (e) {
+    throw new Error(typeof e === 'string' ? e : e?.message || String(e));
+  }
+}
 export async function twainSources() {
   if (isTauri && platform === 'windows') return invoke('twain_sources');
   return { sources: [], manager: false };

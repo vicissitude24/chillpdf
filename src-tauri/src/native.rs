@@ -56,6 +56,46 @@ pub async fn twain_sources<R: Runtime>(app: AppHandle<R>) -> CmdResult<Value> {
     }
 }
 
+/// Is the ODA File Converter (needed for DWG drawings) available? Windows only.
+#[tauri::command]
+pub async fn oda_status(oda: Option<String>) -> CmdResult<Value> {
+    #[cfg(windows)]
+    {
+        let p = tauri::async_runtime::spawn_blocking(move || crate::win::find_oda(oda.as_deref())).await.map_err(err)?;
+        Ok(json!({ "supported": true, "found": p.is_some(), "path": p.map(|p| p.to_string_lossy().into_owned()) }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = oda;
+        Ok(json!({ "supported": false, "found": false, "path": null }))
+    }
+}
+
+/// Convert a DWG drawing to DXF with the ODA File Converter. Windows only.
+#[tauri::command]
+pub async fn dwg_to_dxf<R: Runtime>(app: AppHandle<R>, path: String, oda: Option<String>) -> CmdResult<Value> {
+    #[cfg(windows)]
+    {
+        let st = app.state::<AppState>();
+        let work = st.tmp.join(format!("dwg-{:x}", rand::random::<u32>()));
+        let input = std::path::PathBuf::from(&path);
+        let out = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<std::path::PathBuf> {
+            let exe = crate::win::find_oda(oda.as_deref()).ok_or_else(|| anyhow::anyhow!("ODA_MISSING"))?;
+            crate::win::dwg_to_dxf(&exe, &input, &work)
+        })
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+        st.allow(&out);
+        Ok(json!({ "path": out.to_string_lossy() }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (&app, &path, &oda);
+        Err("DWG_UNSUPPORTED".to_string())
+    }
+}
+
 #[tauri::command]
 pub async fn scan<R: Runtime>(app: AppHandle<R>, source: String) -> CmdResult<Vec<FileRef>> {
     let _ = &source;
